@@ -1888,24 +1888,42 @@ class VendorService:
             from controllers.controllers import normalize_day_key, parse_time_flexible, _generate_blocks, _apply_slot_rows_for_day
             openings = db.session.execute(text('SELECT day,is_open FROM opening_days WHERE vendor_id=:vendor'),
                 {'vendor':vendor_id}).mappings().all()
-            enabled = {normalize_day_key(row['day']): row['is_open'] for row in openings}
+            # Same rule as hfg-booking's slot reads and the onboarding prefill: a
+            # weekday is open unless every opening_days row for it says closed, and a
+            # weekday with no row is open. Treating a missing/duplicate row as closed
+            # here made each nightly run delete a day the booking API kept serving
+            # (and re-creating as unsellable), so that day showed "Full" all day.
+            enabled = {}
+            for row in openings:
+                key = normalize_day_key(row['day'])
+                if key:
+                    enabled[key] = enabled.get(key, False) or bool(row['is_open'])
             by_day = {normalize_day_key(row['day']): row for row in configs}
             games = AvailableGame.query.filter_by(vendor_id=vendor_id).all()
             # Skip dates whose grid is already complete; daily maintenance must
             # not re-lock and rebuild every slot in the rolling window.
             from datetime import date, time
-            inventory = db.session.execute(text(f'''SELECT v.date,s.gaming_type_id,s.start_time,s.end_time
+            inventory = db.session.execute(text(f'''SELECT v.date,s.gaming_type_id,s.start_time,s.end_time,
+                    v.is_available,v.available_slot
                 FROM {table_name} v JOIN slots s ON s.id=v.slot_id
                 WHERE v.vendor_id=:vendor AND v.date BETWEEN :first AND :last'''),
                 {'vendor':vendor_id,'first':start_date,'last':end_date}).all()
             existing = {}
             row_counts = {}
+            # Dates holding a row that still has free units but is marked unsellable.
+            # Every inventory writer keeps is_available=(available_slot > 0), so this
+            # only happens when the operating-hours guard blocked a row that is not on
+            # the date's allowlist (e.g. re-created by a slot read after a bad rebuild).
+            # Rebuilding the date re-allowlists its grid; retired rows stay blocked.
+            blocked = set()
             for row in inventory:
                 day = row.date if isinstance(row.date,date) else date.fromisoformat(str(row.date))
                 start = row.start_time if isinstance(row.start_time,time) else time.fromisoformat(str(row.start_time))
                 end = row.end_time if isinstance(row.end_time,time) else time.fromisoformat(str(row.end_time))
                 existing.setdefault(day,set()).add((row.gaming_type_id,start,end))
                 row_counts[day] = row_counts.get(day,0)+1
+                if not row.is_available and int(row.available_slot or 0) > 0:
+                    blocked.add(day)
             weekdays = ['mon','tue','wed','thu','fri','sat','sun']
             inserted = 0
             for weekday, key in enumerate(weekdays):
@@ -1921,11 +1939,12 @@ class VendorService:
                 blocks = _generate_blocks(start_date, parse_time_flexible(config['opening_time']),
                     parse_time_flexible(config['closing_time']), int(config['slot_duration']))
                 expected = {(int(game.id),left,right) for game in games if int(game.total_slot or 0)>0
-                            for left,right in blocks} if enabled.get(key,False) else set()
-                days = [day for day in days if existing.get(day,set()) != expected or row_counts.get(day,0) != len(expected)]
+                            for left,right in blocks} if enabled.get(key,True) else set()
+                days = [day for day in days if day in blocked or existing.get(day,set()) != expected
+                        or row_counts.get(day,0) != len(expected)]
                 if not days:
                     continue
-                result = _apply_slot_rows_for_day(vendor_id, games, days, blocks, bool(enabled.get(key, False)))
+                result = _apply_slot_rows_for_day(vendor_id, games, days, blocks, bool(enabled.get(key, True)))
                 inserted += result['inserted_rows']
             return inserted
 
