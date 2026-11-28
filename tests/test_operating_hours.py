@@ -312,3 +312,71 @@ def test_new_grid_does_not_block_unreserved_future_dates(setup):
     assert save(e,slot_duration=30,window_days=14).status_code == 200
     assert e.db.session.execute(text("SELECT COUNT(*) FROM vendor_1_slot WHERE date='2026-10-12' AND is_available=TRUE")).scalar() == 4
     assert e.db.session.execute(text("SELECT COUNT(*) FROM vendor_1_slot WHERE date='2026-10-05' AND is_available=TRUE")).scalar() == 2
+
+
+def _cron_extender(e, monkeypatch):
+    import sys
+    import types
+    source = Path(__file__).resolve().parents[1] / 'services/services.py'
+    cls = next(n for n in ast.parse(source.read_text()).body if isinstance(n, ast.ClassDef) and n.name == 'VendorService')
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'extend_vendor_slot_window')
+    method.decorator_list = []
+    scope = dict(e.scope)
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), 'exec'), scope)
+    controller = types.ModuleType('controllers.controllers')
+    for name in ('normalize_day_key', 'parse_time_flexible', '_generate_blocks', '_apply_slot_rows_for_day'):
+        setattr(controller, name, e.scope[name])
+    monkeypatch.setitem(sys.modules, 'controllers.controllers', controller)
+    return scope['extend_vendor_slot_window']
+
+
+def test_cron_treats_weekday_without_opening_row_as_open_like_slot_reads(setup, monkeypatch):
+    """hfg-booking serves a weekday with saved hours and no opening_days row.
+
+    The nightly cron used to read that weekday as closed and delete its grid every
+    run, while the slot read re-created it as unsellable ("Full" all day)."""
+    e = setup
+    assert save(e).status_code == 200
+    extend = _cron_extender(e, monkeypatch)
+    with e.app.app_context():
+        e.db.session.execute(text('DELETE FROM opening_days'))
+        e.db.session.commit()
+        monday = date(2026, 10, 12)
+        extend(1, monday, monday)
+        assert e.db.session.execute(text('SELECT COUNT(*) FROM vendor_1_slot WHERE date=:d AND is_available=TRUE'),
+                                    {'d': monday}).scalar() == 2
+        # Duplicate legacy rows: any open row keeps the weekday open.
+        e.db.session.execute(text("INSERT INTO opening_days VALUES (1,'Monday',TRUE),(1,'mon',FALSE)"))
+        e.db.session.commit()
+        extend(1, monday, monday)
+        assert e.db.session.execute(text('SELECT COUNT(*) FROM vendor_1_slot WHERE date=:d AND is_available=TRUE'),
+                                    {'d': monday}).scalar() == 2
+        # A weekday explicitly closed everywhere is still closed.
+        e.db.session.execute(text('UPDATE opening_days SET is_open=FALSE'))
+        e.db.session.commit()
+        extend(1, monday, monday)
+        assert e.db.session.execute(text('SELECT COUNT(*) FROM vendor_1_slot WHERE date=:d'), {'d': monday}).scalar() == 0
+
+
+def test_cron_reopens_complete_grid_blocked_by_stale_allowlist(setup, monkeypatch):
+    """A date whose rows all exist but are unsellable with free units is rebuilt."""
+    e = setup
+    assert save(e).status_code == 200
+    extend = _cron_extender(e, monkeypatch)
+    with e.app.app_context():
+        day = date(2026, 10, 5)
+        e.db.session.execute(text('DELETE FROM vendor_operating_schedule_slots WHERE date=:d'), {'d': day})
+        e.db.session.execute(text('UPDATE vendor_1_slot SET is_available=TRUE WHERE date=:d'), {'d': day})
+        e.db.session.commit()
+        # The operating-hours guard blocks rows missing from the allowlist.
+        assert e.db.session.execute(text('SELECT COUNT(*) FROM vendor_1_slot WHERE date=:d AND is_available=TRUE'),
+                                    {'d': day}).scalar() == 0
+        extend(1, day, day)
+        rows = e.db.session.execute(text('SELECT available_slot,is_available FROM vendor_1_slot WHERE date=:d'),
+                                    {'d': day}).all()
+        assert len(rows) == 2 and all(r.available_slot == 3 and r.is_available for r in rows)
+        # A held unit is preserved by the rebuild.
+        e.db.session.execute(text('UPDATE vendor_1_slot SET available_slot=2 WHERE date=:d'), {'d': day})
+        e.db.session.commit()
+        extend(1, day, day)
+        assert e.db.session.execute(text('SELECT MIN(available_slot) FROM vendor_1_slot WHERE date=:d'), {'d': day}).scalar() == 2
