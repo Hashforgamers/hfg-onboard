@@ -70,6 +70,11 @@ def clean_fields(value, depth=0):
         for key, item in list(value.items())[:100]:
             if not isinstance(key, str) or len(key) > 60 or _is_sensitive_key(key):
                 continue
+            if key.lower().startswith(_ALLOWED_FLAG_PREFIXES) and isinstance(item, dict):
+                # Presence flags: keep booleans only, whatever the (document) key names.
+                cleaned[key] = {k: v for k, v in list(item.items())[:20]
+                                if isinstance(k, str) and len(k) <= 60 and isinstance(v, bool)}
+                continue
             item = clean_fields(item, depth + 1)
             if item is not None:
                 cleaned[key] = item

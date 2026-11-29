@@ -67,13 +67,13 @@ def test_sensitive_keys_are_dropped_at_any_depth():
         'documents': {'a': 'b'}, 'file': 'x',
         'nested': {'aadhaar': '1', 'ok': 1},
         'has_owner_proof_number': True, 'has_tax_id': False,
-        'documents_attached': {'bank_acc_details': True},
+        'documents_attached': {'bank_acc_details': True, 'tax_identification_number': False, 'x': 'leak'},
         'pincode': '411001', 'business_registration_type': 'GST Certificate',
     })
     assert fields == {
         'nested': {'ok': 1},
         'has_owner_proof_number': True, 'has_tax_id': False,
-        'documents_attached': {'bank_acc_details': True},
+        'documents_attached': {'bank_acc_details': True, 'tax_identification_number': False},
         'pincode': '411001', 'business_registration_type': 'GST Certificate',
     }
 
