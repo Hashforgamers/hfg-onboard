@@ -160,6 +160,8 @@ def validate_upsert(data, user_agent=''):
 
 _LOCKED = "onboarding_leads.status IN ('submitted', 'converted')"
 
+# Parameters used more than once are CAST so psycopg 3 (one server-side parameter per
+# name) deduces a single type; production uses psycopg 3.
 UPSERT_SQL = f"""
 INSERT INTO onboarding_leads (
     lead_session_id, contact_name, email, phone, cafe_name, city, fields,
@@ -167,10 +169,10 @@ INSERT INTO onboarding_leads (
     utm_source, utm_medium, utm_campaign, referrer, user_agent, vendor_id, submitted_at
 ) VALUES (
     CAST(:lead_session_id AS uuid), :contact_name, :email, :phone, :cafe_name, :city, CAST(:fields AS jsonb),
-    :last_step_index, :last_step_name, :max_step_reached, :total_steps, :status,
+    :last_step_index, :last_step_name, :max_step_reached, :total_steps, CAST(:status AS varchar),
     :utm_source, :utm_medium, :utm_campaign, :referrer, :user_agent,
-    (SELECT id FROM vendors WHERE id = :vendor_id),
-    CASE WHEN :status = 'submitted' THEN now() END
+    (SELECT id FROM vendors WHERE id = CAST(:vendor_id AS integer)),
+    CASE WHEN CAST(:status AS varchar) = 'submitted' THEN now() END
 )
 ON CONFLICT (lead_session_id) DO UPDATE SET
     contact_name = CASE WHEN {_LOCKED} THEN onboarding_leads.contact_name
@@ -222,7 +224,7 @@ def link_submitted_lead(lead_session_id, vendor_id, engine=None):
     with engine.begin() as conn:
         result = conn.execute(text(f"""
             UPDATE onboarding_leads SET
-                vendor_id = COALESCE(vendor_id, :vendor_id),
+                vendor_id = COALESCE(vendor_id, CAST(:vendor_id AS integer)),
                 status = CASE WHEN {_STATUS_RANK_SQL.format(col='status')} < 2 THEN 'submitted' ELSE status END,
                 submitted_at = COALESCE(submitted_at, now()),
                 updated_at = now()
@@ -349,9 +351,11 @@ def update_lead(lead_id, data, session=None):
         status = str(data.get('status') or '').strip().lower()
         if status not in STATUSES:
             return None, 'Invalid status'
-        sets.append('status = :status')
-        sets.append("contacted_at = CASE WHEN :status = 'contacted' THEN now() ELSE contacted_at END")
-        sets.append("submitted_at = CASE WHEN :status IN ('submitted', 'converted') THEN COALESCE(submitted_at, now()) ELSE submitted_at END")
+        # Explicit casts: psycopg 3 binds a repeated name as one typed parameter.
+        sets.append('status = CAST(:status AS varchar)')
+        sets.append("contacted_at = CASE WHEN CAST(:status AS varchar) = 'contacted' THEN now() ELSE contacted_at END")
+        sets.append("submitted_at = CASE WHEN CAST(:status AS varchar) IN ('submitted', 'converted') "
+                    "THEN COALESCE(submitted_at, now()) ELSE submitted_at END")
         params['status'] = status
     if 'notes' in data:
         notes = str(data.get('notes') or '')
