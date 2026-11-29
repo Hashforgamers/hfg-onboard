@@ -15,6 +15,7 @@ from controllers.super_admin_controller import super_admin_bp
 from controllers.vendor_games import vendor_games_bp
 from controllers.collaborator_controller import collaborator_bp
 from controllers.order_controller import order_bp
+from controllers.onboarding_leads_controller import onboarding_leads_bp
 
 
 def _is_insecure_secret(value: str, placeholders: set[str]) -> bool:
@@ -73,6 +74,7 @@ def create_app():
     app.register_blueprint(vendor_games_bp, url_prefix='/api')
     app.register_blueprint(collaborator_bp, url_prefix='/api')
     app.register_blueprint(order_bp, url_prefix='/api')
+    app.register_blueprint(onboarding_leads_bp, url_prefix='/api')
 
     # Configure logging
     debug_mode = os.getenv("DEBUG_MODE", "false").lower() == "true"
