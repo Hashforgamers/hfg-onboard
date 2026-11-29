@@ -1005,6 +1005,18 @@ def verify_self_onboard_email_otp():
         return jsonify({"success": False, "message": "OTP verification failed"}), 500
 
 
+def _link_onboarding_lead(lead_session_id, vendor_id):
+    """Mark the self-onboarding lead as submitted. Never affects the onboarding response."""
+    if not lead_session_id:
+        return
+    try:
+        from services.onboarding_leads import link_submitted_lead
+        link_submitted_lead(lead_session_id, vendor_id)
+    except Exception as exc:
+        current_app.logger.warning("onboarding_lead_link_failed vendor_id=%s exception_type=%s",
+                                   vendor_id, type(exc).__name__)
+
+
 @vendor_bp.route('/onboard', methods=['POST'])
 def onboard_vendor():
     current_app.logger.debug("Received onboarding request")
@@ -1215,6 +1227,7 @@ def onboard_vendor():
                    else "Onboarding could not be completed. Please retry.")
         return jsonify(success=False, message=message, request_id=g.request_id), (502 if stage == "document_upload" else 500)
 
+    _link_onboarding_lead(data.get('lead_session_id'), vendor_id)
     email_sent = VendorService.send_welcome_email(vendor, **delivery)
     message = ('Your cafe is active. Check your email for your login credentials and cafe PIN. '
                'Sign in to choose and buy a subscription.' if activated else 'Vendor onboarded successfully.')
