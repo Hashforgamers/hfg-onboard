@@ -1,0 +1,3 @@
+After a successful self-onboarding, `services/meta_capi.py` sends `CompleteRegistration` to the Meta Conversions API with event_id `onboard-{vendor_id}`. The onboarding site's browser pixel sends the same ID, so Meta counts one sign-up.
+Set `META_CAPI_ACCESS_TOKEN` (Events Manager > HFG Pixel > Settings > Conversions API) to enable it. `META_PIXEL_ID` defaults to 4103343993300652. Set `META_TEST_EVENT_CODE` only while testing: those events are still counted, and it must be removed afterwards.
+Optional `/api/onboard` json keys: `meta_fbp`, `meta_fbc`, `meta_event_source_url`. They are not stored. Email, phone and name are SHA-256 hashed before sending.

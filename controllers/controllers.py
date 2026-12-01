@@ -11,6 +11,7 @@ import math
 import string
 from services.services import VendorService
 from services.seo_ping import ping_vendors
+from services.meta_capi import send_registration
 from werkzeug.utils import secure_filename
 import json
 from flask_mail import Message
@@ -1039,6 +1040,8 @@ def onboard_vendor():
         return jsonify({'message': 'Invalid JSON format'}), 400
 
     onboarding_source = str(data.get("onboarding_source", "")).strip().lower()
+    # Ad attribution only; kept out of everything that is stored or validated.
+    meta = {key: data.pop(key, None) for key in ("meta_fbp", "meta_fbc", "meta_event_source_url")}
 
     # For dashboard branch onboarding, hydrate missing fields from the owner's latest existing cafe.
     # Keeps "add branch" flows short while preserving full self-onboard validation strictness.
@@ -1228,6 +1231,8 @@ def onboard_vendor():
         return jsonify(success=False, message=message, request_id=g.request_id), (502 if stage == "document_upload" else 500)
 
     _link_onboarding_lead(data.get('lead_session_id'), vendor_id)
+    if activated:
+        send_registration(vendor_id, data, meta, request.headers, request.remote_addr)
     email_sent = VendorService.send_welcome_email(vendor, **delivery)
     message = ('Your cafe is active. Check your email for your login credentials and cafe PIN. '
                'Sign in to choose and buy a subscription.' if activated else 'Vendor onboarded successfully.')
