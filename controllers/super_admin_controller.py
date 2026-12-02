@@ -558,6 +558,9 @@ def claim_early_onboard_promotion():
 @super_admin_bp.route('/admin/settlements/daily', methods=['GET'])
 @require_super_admin
 def get_daily_settlement_summary():
+    """Old Payment Center summary, now backed by the EOD payouts ledger (same keys)."""
+    from services import cafe_payouts
+
     for_date = _parse_date(request.args.get("date"))
     if not for_date:
         return jsonify({"success": False, "message": "date must be YYYY-MM-DD"}), 400
@@ -565,29 +568,41 @@ def get_daily_settlement_summary():
     vendor_raw = request.args.get("vendor_id")
     vendor_id = int(vendor_raw) if vendor_raw and str(vendor_raw).isdigit() else None
 
-    payload = SuperAdminService.get_settlement_summary(settlement_date=for_date, vendor_id=vendor_id)
-    return jsonify({"success": True, **payload}), 200
+    overview = cafe_payouts.eod_overview(for_date)
+    rows = [r for r in overview["rows"] if vendor_id is None or r["vendor_id"] == vendor_id]
+    items = [
+        {
+            "vendor_id": r["vendor_id"],
+            "cafe_name": r["cafe_name"],
+            "booking_count": r["bookings"],
+            "transaction_count": r["transactions"],
+            "app_collected": r["collected_by_hash"],
+            "pending_settlement": max(r["due_now"], 0.0),
+            "already_settled": r["paid_for_day"],
+        }
+        for r in rows
+    ]
+    return jsonify({
+        "success": True,
+        "date": for_date.isoformat(),
+        "summary": {
+            "vendors": len(items),
+            "total_app_collected": round(sum(i["app_collected"] for i in items), 2),
+            "total_pending_settlement": round(sum(i["pending_settlement"] for i in items), 2),
+            "total_already_settled": round(sum(i["already_settled"] for i in items), 2),
+        },
+        "rows": items,
+    }), 200
 
 
 @super_admin_bp.route('/admin/settlements/daily/settle', methods=['POST'])
 @require_super_admin
 def settle_vendor_daily():
-    data = request.get_json(silent=True) or {}
-    vendor_id = data.get("vendor_id")
-    if vendor_id is None:
-        return jsonify({"success": False, "message": "vendor_id is required"}), 400
-    try:
-        vendor_id = int(vendor_id)
-    except Exception:
-        return jsonify({"success": False, "message": "vendor_id must be integer"}), 400
-
-    for_date = _parse_date(data.get("date"))
-    if not for_date:
-        return jsonify({"success": False, "message": "date must be YYYY-MM-DD"}), 400
-
-    actor = str(data.get("actor") or "super_admin").strip()
-    payload = SuperAdminService.settle_vendor_day(vendor_id=vendor_id, settlement_date=for_date, actor=actor)
-    return jsonify({"success": True, "result": payload}), 200
+    """Retired: it flipped settlement_status without recording a payout or UTR."""
+    return jsonify({
+        "success": False,
+        "message": "Settling moved to Payouts. Mark the payout as paid there with its UTR.",
+    }), 410
 
 
 @super_admin_bp.route('/admin/vendors/<int:vendor_id>', methods=['DELETE'])
