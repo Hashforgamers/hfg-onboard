@@ -17,6 +17,7 @@ import json
 from flask_mail import Message
 from services.cloudinary_services import CloudinaryGameImageService
 from models.document import Document
+from services.document_files import DocumentFileError, file_response, parse_stored_url, validate_document_file
 
 from services.utils import process_files
 
@@ -1300,7 +1301,10 @@ def get_unverified_documents(vendor_id):
 def upload_vendor_missing_document(vendor_id):
     """
     Upload a missing (or replace existing) required onboarding document by document_type.
+    Needs the cafe owner's login, like replacing a document.
     """
+    denied = _authorize_hours_owner(vendor_id)
+    if denied: return denied
     try:
         vendor = Vendor.query.get(vendor_id)
         if not vendor:
@@ -1314,8 +1318,10 @@ def upload_vendor_missing_document(vendor_id):
             }), 400
 
         file_obj = request.files.get("document")
-        if not file_obj or not file_obj.filename:
-            return jsonify({"success": False, "message": "document file is required"}), 400
+        try:
+            validate_document_file(file_obj)
+        except DocumentFileError as err:
+            return jsonify({"success": False, "message": err.message}), err.status
 
         upload_result = CloudinaryGameImageService.upload_vendor_document(
             document_file=file_obj,
@@ -1332,16 +1338,14 @@ def upload_vendor_missing_document(vendor_id):
         existing = Document.query.filter_by(vendor_id=vendor_id, document_type=document_type).first()
         if existing:
             old_public_id = existing.public_id
+            old_url = existing.document_url
             existing.document_url = upload_result.get("url")
             existing.public_id = upload_result.get("public_id")
             existing.status = "unverified"
             existing.uploaded_at = dt.utcnow()
             document = existing
             if old_public_id and old_public_id != existing.public_id:
-                try:
-                    CloudinaryGameImageService.delete_image(old_public_id)
-                except Exception:
-                    pass
+                _delete_document_asset(old_url, old_public_id)
         else:
             document = Document(
                 vendor_id=vendor_id,
@@ -1397,8 +1401,10 @@ def replace_vendor_document(vendor_id, document_id):
             return jsonify({"success": False, "message": "Document not found"}), 404
 
         file_obj = request.files.get("document")
-        if not file_obj or not file_obj.filename:
-            return jsonify({"success": False, "message": "document file is required"}), 400
+        try:
+            validate_document_file(file_obj)
+        except DocumentFileError as err:
+            return jsonify({"success": False, "message": err.message}), err.status
 
         upload_result = CloudinaryGameImageService.upload_vendor_document(
             document_file=file_obj,
@@ -1413,6 +1419,7 @@ def replace_vendor_document(vendor_id, document_id):
             }), 500
 
         old_public_id = document.public_id
+        old_url = document.document_url
         document.document_url = upload_result.get("url")
         document.public_id = upload_result.get("public_id")
         document.status = "unverified"
@@ -1421,10 +1428,7 @@ def replace_vendor_document(vendor_id, document_id):
 
         # Best-effort cleanup for old file (ignore failures).
         if old_public_id and old_public_id != document.public_id:
-            try:
-                CloudinaryGameImageService.delete_image(old_public_id)
-            except Exception:
-                pass
+            _delete_document_asset(old_url, old_public_id)
 
         return jsonify({
             "success": True,
@@ -1442,6 +1446,31 @@ def replace_vendor_document(vendor_id, document_id):
         db.session.rollback()
         current_app.logger.error("Failed to replace document vendor_id=%s document_id=%s err=%s", vendor_id, document_id, exc)
         return jsonify({"success": False, "message": "Failed to update document"}), 500
+
+def _delete_document_asset(url, public_id):
+    """Best-effort removal of a replaced file, with the right Cloudinary resource type."""
+    try:
+        import cloudinary.uploader
+        stored = parse_stored_url(url or "", public_id)
+        if stored.provider == "cloudinary" and public_id:
+            cloudinary.uploader.destroy(public_id, resource_type=stored.resource_type, type=stored.delivery_type)
+    except Exception:
+        current_app.logger.warning("document_cleanup_failed public_id=%s", public_id)
+
+
+@vendor_bp.route('/vendor/<int:vendor_id>/documents/<int:document_id>/file', methods=['GET'])
+def vendor_document_file(vendor_id, document_id):
+    """The owner's own uploaded file, for the dashboard preview panel."""
+    denied = _authorize_hours_owner(vendor_id)
+    if denied: return denied
+    document = Document.query.filter_by(id=document_id, vendor_id=vendor_id).first()
+    if not document:
+        return jsonify({"success": False, "message": "Document not found"}), 404
+    try:
+        return file_response(document, download=request.args.get("download") == "1")
+    except DocumentFileError as err:
+        return jsonify({"success": False, "message": err.message}), err.status
+
 
 @vendor_bp.route('/vendor/document/<int:document_id>/verify', methods=['POST'])
 def verify_document(document_id):

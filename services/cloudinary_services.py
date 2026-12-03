@@ -414,19 +414,20 @@ class CloudinaryGameImageService:
             safe_cafe_name = secure_filename(cafe_name.replace(' ', '_').lower()) if cafe_name else 'unknown_cafe'
             folder_path = f"VENDOR_DOCUMENTS/{safe_cafe_name}_ID_{vendor_id}"
             import uuid
-            public_id = f"{document_type}_{uuid.uuid4().hex}"
+            from services.document_files import cloudinary_upload_options, file_extension
+
+            ext = file_extension(getattr(document_file, 'filename', ''))
+            options = cloudinary_upload_options(ext, document_type, folder_path, uuid.uuid4().hex)
+            try:
+                document_file.stream.seek(0)
+            except Exception:
+                pass
 
             current_app.logger.info("Uploading onboarding document")
-            
-            # Upload document to Cloudinary
-            upload_result = cloudinary.uploader.upload(
-                document_file,
-                folder=folder_path,
-                public_id=public_id,
-                resource_type="auto",
-                overwrite=False,
-                quality="auto:best"
-            )
+
+            # Word files are stored as raw files with their extension; images and PDFs as
+            # image resources, exactly as uploaded (no quality transformation).
+            upload_result = cloudinary.uploader.upload(document_file, **options)
 
             if 'secure_url' in upload_result and 'public_id' in upload_result:
                 current_app.logger.info("Onboarding document uploaded")
