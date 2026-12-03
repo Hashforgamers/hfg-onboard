@@ -4,10 +4,13 @@ import html
 import os
 from typing import Optional
 
-from flask import Blueprint, current_app, jsonify, make_response, request
+import hmac
+
+from flask import Blueprint, current_app, g, jsonify, make_response, request
 
 from db.extensions import db
 from models.bookingQueue import BookingQueue
+from services import admin_auth
 from services.super_admin_service import SuperAdminService
 
 super_admin_bp = Blueprint('super_admin', __name__)
@@ -112,7 +115,28 @@ def _promo_claim_html(ok: bool, message: str, dashboard_url: Optional[str] = Non
     return response
 
 
+_READ_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def _api_path() -> str:
+    path = request.path or "/"
+    return path[4:] if path.startswith("/api/") else path
+
+
+def _client_ip() -> str:
+    forwarded = request.headers.get("X-Admin-Client-Ip") or request.headers.get("X-Forwarded-For") or request.remote_addr or ""
+    return forwarded.split(",")[0].strip()[:64]
+
+
+def current_admin():
+    """The signed-in Hash team member for this request, or None for key-only callers."""
+    return getattr(g, "admin_user", None)
+
+
 def require_super_admin(fn):
+    """Needs SUPER_ADMIN_API_KEY. When the console also sends a member's session
+    (X-Admin-Session), the session must be valid and the member's role must allow the
+    request; console changes are written to the audit log."""
     @wraps(fn)
     def wrapper(*args, **kwargs):
         expected = (os.getenv("SUPER_ADMIN_API_KEY") or "").strip()
@@ -121,11 +145,49 @@ def require_super_admin(fn):
             return jsonify({"success": False, "message": "Super-admin access is not configured"}), 503
 
         provided = _extract_admin_key()
-        if not provided or provided != expected:
+        if not provided or not hmac.compare_digest(provided, expected):
             return jsonify({"success": False, "message": "Unauthorized"}), 401
-        return fn(*args, **kwargs)
+
+        g.admin_user = None
+        token = (request.headers.get("X-Admin-Session") or "").strip()
+        if token:
+            try:
+                user = admin_auth.resolve_session(token)
+            except Exception:
+                db.session.rollback()
+                current_app.logger.exception("Admin session check failed")
+                return jsonify({"success": False, "message": "Sign-in check failed. Please retry."}), 503
+            if not user:
+                return jsonify({"success": False, "code": "session_expired", "message": "Your session has ended. Sign in again."}), 401
+            permission = admin_auth.permission_for(request.method, _api_path())
+            if not admin_auth.can(user["role"], permission):
+                return jsonify({"success": False, "code": "forbidden",
+                                "message": f"Your role ({user['role_label']}) can't do this. Ask an owner or admin."}), 403
+            g.admin_user = user
+
+        response = make_response(fn(*args, **kwargs))
+        path = _api_path()
+        if request.method.upper() not in _READ_METHODS and not path.startswith("/admin/auth/") and not path.endswith("/preview"):
+            admin_auth.audit_request(g.admin_user, request.method, path, response.status_code, _client_ip())
+        return response
 
     return wrapper
+
+
+def _actor_email(default="super_admin"):
+    user = current_admin()
+    return user["email"] if user else default
+
+
+def _followup_hook(fn, *args):
+    """Follow-up bookkeeping must never break the action that triggered it."""
+    try:
+        from services import admin_console
+        return fn(admin_console, *args)
+    except Exception:
+        db.session.rollback()
+        current_app.logger.warning("Follow-up bookkeeping failed", exc_info=True)
+        return None
 
 
 @super_admin_bp.route('/admin/vendors', methods=['GET'])
@@ -158,6 +220,9 @@ def list_vendors():
         verified_only=verified_only,
         subscription_state=subscription_state,
         inactive_over_days=inactive_over_days,
+        lite=_parse_bool(request.args.get('lite'), False),
+        stage=(request.args.get('stage') or '').strip().lower() or None,
+        sort=(request.args.get('sort') or '').strip().lower() or None,
     )
     return jsonify({"success": True, **payload}), 200
 
@@ -177,11 +242,13 @@ def update_vendor_status(vendor_id):
     try:
         data = request.get_json(silent=True) or {}
         new_status = (data.get('status') or '').strip().lower()
-        changed_by = (data.get('changed_by') or 'super_admin').strip()
+        changed_by = _actor_email((data.get('changed_by') or 'super_admin').strip())
 
         ok, message = SuperAdminService.update_vendor_status(vendor_id, new_status, changed_by=changed_by)
         if not ok:
             return jsonify({"success": False, "message": message}), 400
+        if new_status == 'active':
+            _followup_hook(lambda c: c.close_document_followups(vendor_id, changed_by))
 
         return jsonify({"success": True, "message": message}), 200
     except Exception as exc:
@@ -202,6 +269,8 @@ def verify_vendor_documents(vendor_id):
     ok, message = SuperAdminService.verify_documents(vendor_id, document_ids, target_status)
     if not ok:
         return jsonify({"success": False, "message": message}), 400
+    if target_status == 'rejected':
+        _followup_hook(lambda c: c.open_document_followup(vendor_id, _actor_email(), "Chase rejected documents", "Documents rejected in review."))
 
     return jsonify({"success": True, "message": message}), 200
 
@@ -454,7 +523,7 @@ def vendor_deactivation_notification_summary(vendor_id):
 def send_vendor_information_request(vendor_id):
     data = request.get_json(silent=True) or {}
     message = str(data.get("message") or "").strip() or None
-    sent_by = str(data.get("sent_by") or "super_admin_dashboard").strip()
+    sent_by = _actor_email(str(data.get("sent_by") or "super_admin_dashboard").strip())
     ok, result_message, payload = SuperAdminService.send_document_information_request(
         vendor_id,
         message=message,
@@ -462,6 +531,9 @@ def send_vendor_information_request(vendor_id):
     )
     if not ok:
         return jsonify({"success": False, "message": result_message}), 400
+    followup_id = _followup_hook(lambda c: c.open_document_followup(vendor_id, sent_by, "Waiting on requested information", message or ""))
+    if payload is not None:
+        payload["followup_id"] = followup_id
     return jsonify({"success": True, "message": result_message, "data": payload}), 200
 
 
@@ -642,8 +714,22 @@ def request_document_reupload(vendor_id, document_id):
         db.session.rollback()
         current_app.logger.exception('Unable to save re-upload request')
         return jsonify(success=False, message='Unable to save request. Please retry.'), 503
-    sent, _, _ = SuperAdminService.send_document_information_request(vendor_id, message=f"Please re-upload {doc.document_type}: {reason.strip()}\nOpen Account Settings → Verified Documents to preview and replace the file.")
-    return jsonify(success=True, request_id=request_id, email_sent=sent, message='Re-upload requested.' if sent else 'Request saved; email delivery failed. The request is visible in the dashboard.'), 201
+    actor = _actor_email()
+    followup_id = _followup_hook(lambda c: c.open_document_followup(
+        vendor_id, actor, f"Re-upload: {(doc.document_type or 'document').replace('_', ' ')}", reason.strip()))
+    sent = False
+    try:
+        from services import admin_console
+        admin_console.send_template(
+            "document_reupload", vendor_id=vendor_id, followup_id=followup_id, sent_by=actor,
+            extra={"document": (doc.document_type or "document").replace("_", " "), "reason": reason.strip()},
+        )
+        sent = True
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.warning("Re-upload email failed vendor=%s: %s", vendor_id, exc)
+    return jsonify(success=True, request_id=request_id, email_sent=sent, followup_id=followup_id,
+                   message='Re-upload requested.' if sent else 'Request saved; email delivery failed. The request is visible in the dashboard.'), 201
 
 
 @super_admin_bp.route('/admin/support-issues', methods=['GET'])
