@@ -12,14 +12,14 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
-from services import cafe_payouts, settlement_math
+from services import cafe_invoices, cafe_payouts, settlement_math
 from services.cafe_payouts import PayoutError
 from services.razorpayx_client import RazorpayXError
 
 DAY = date(2026, 11, 30)
 
 SCHEMA = """
-DROP TABLE IF EXISTS cafe_payout_items, cafe_payout_details, cafe_payout_settings, cafe_razorpayx_accounts,
+DROP TABLE IF EXISTS cafe_fee_invoice_items, cafe_fee_invoices, cafe_payout_items, cafe_payout_details, cafe_payout_settings, cafe_razorpayx_accounts,
     payout_transactions, bank_transfer_details, transactions, vendors CASCADE;
 CREATE TABLE vendors (id INTEGER PRIMARY KEY, cafe_name TEXT);
 CREATE TABLE bank_transfer_details (
@@ -323,3 +323,91 @@ def test_mark_paid_route_maps_errors(client, monkeypatch):
                       headers={"x-admin-key": "admin-key"})
     assert res.status_code == 409 and res.get_json()["message"] == "Nothing is due"
     assert client.post("/api/admin/payouts/mark-paid", json={}, headers={"x-admin-key": "admin-key"}).status_code == 400
+
+
+def booking_status(s, tid):
+    return s.execute(text("SELECT settlement_status FROM transactions WHERE id = :t"), {"t": tid}).scalar()
+
+
+def test_paid_payout_settles_hash_collected_bookings_and_undo_restores(s):
+    online = tx(s, 87, 30, fee=3, booking_id=1)
+    cash_due = tx(s, 87, 20, fee=1, booking_id=3, use_case="pay_at_cafe", mode="pay_at_cafe")
+    s.commit()
+    res = cafe_payouts.mark_paid(87, DAY, "UTRSET0001", "BANK", "bhanu", session=s)
+    assert res["bookings_settled"] == 1
+    # The cafe dashboard reads this column: the online booking no longer shows pending.
+    assert booking_status(s, online) == "completed"
+    # Pay at cafe stays pending: that means the gamer still owes the cafe.
+    assert booking_status(s, cash_due) == "pending"
+    cafe_payouts.void_payout(res["payout_id"], "Wrong amount", "bhanu", session=s)
+    assert booking_status(s, online) == "pending"
+
+
+def test_existing_paid_payouts_are_backfilled(s):
+    online = tx(s, 87, 30, fee=3, booking_id=1)
+    s.commit()
+    cafe_payouts.mark_paid(87, DAY, "UTRBACK001", "BANK", "bhanu", session=s)
+    s.execute(text("UPDATE transactions SET settlement_status = 'pending'"))
+    s.execute(text("UPDATE cafe_payout_items SET prev_settlement_status = NULL"))
+    s.commit()
+    cafe_payouts._tables_ready = False
+    cafe_payouts.ensure_tables(s)
+    assert booking_status(s, online) == "completed"
+
+
+def test_payout_made_today_for_earlier_days_shows_paid(s, monkeypatch):
+    tx(s, 87, 50, fee=5, booking_id=1, utc=datetime(2026, 11, 28, 8, 0))
+    s.commit()
+    monkeypatch.setattr(cafe_payouts, "now_ist", lambda: datetime(2026, 11, 30, 15, 6))
+    cafe_payouts.mark_paid(87, DAY, "UTRTODAY01", "BANK", "bhanu", session=s)
+    ov = cafe_payouts.eod_overview(DAY, session=s)
+    beyond = row(ov, 87)
+    assert beyond["status"] == "paid" and beyond["paid_today"] == 45 and beyond["paid_today_count"] == 1
+    assert beyond["last_paid"]["utr"] == "UTRTODAY01"
+    assert ov["summary"]["paid_today"] == 45 and ov["summary"]["cafes_paid_today"] == 1
+    lines = cafe_payouts.vendor_detail(87, DAY, session=s)["lines"]
+    assert [(l["day"], l["payout_status"], l["utr"]) for l in lines] == [("2026-11-28", "paid", "UTRTODAY01")]
+
+
+def test_invoice_bills_cafe_fees_and_stops_payout_netting(s):
+    seed(s)  # Beyond games: 44 due, includes a 1.00 fee on a cash booking
+    draft = cafe_invoices.unbilled(DAY, DAY, 87, session=s)["draft"]
+    assert draft["totals"]["total"] == 1 and draft["line_count"] == 1
+    listing = cafe_invoices.unbilled(DAY, DAY, session=s)
+    assert listing["cafes"][0]["vendor_id"] == 87 and listing["total"] == 1
+
+    inv = cafe_invoices.create_invoice(87, DAY, DAY, "bhanu", expected_total=1, session=s)
+    assert inv["invoice_number"] == "HFG/2026-27/0001" and inv["status"] == "ISSUED"
+    assert inv["due_date"] == "2026-12-08"
+    # The fee is now billed, so the payout is the full 45 instead of 44.
+    beyond = row(cafe_payouts.eod_overview(DAY, session=s), 87)
+    assert beyond["due_now"] == 45 and beyond["invoiced_open"] == 1
+    assert beyond["open_invoices"][0]["invoice_number"] == "HFG/2026-27/0001"
+    with pytest.raises(PayoutError):
+        cafe_invoices.create_invoice(87, DAY, DAY, "bhanu", session=s)  # nothing left to bill
+
+    paid = cafe_invoices.mark_invoice_paid(inv["id"], "UPIREF1234", "UPI", "bhanu", session=s)
+    assert paid["status"] == "PAID" and paid["totals"]["balance"] == 0
+    cafe_payouts.mark_paid(87, DAY, "UTRINV0001", "BANK", "bhanu", expected_amount=45, session=s)
+    beyond = row(cafe_payouts.eod_overview(DAY, session=s), 87)
+    assert beyond["due_now"] == 0 and beyond["ledger_balance"] == 0
+    summary = cafe_invoices.list_invoices(session=s)["summary"]
+    assert summary["collected"] == 1 and summary["outstanding"] == 0
+
+
+def test_void_invoice_returns_fees_to_netting_and_numbers_continue(s):
+    tx(s, 5, 100, fee=8, booking_id=20, use_case="pay_at_cafe", mode="pay_at_cafe")
+    s.commit()
+    cafe_invoices.update_profile({"gst_rate": 18, "state": "Karnataka", "gstin": "29abcde1234f1z5", "prefix": "HASH"}, "bhanu", session=s)
+    inv = cafe_invoices.create_invoice(5, DAY, DAY, "bhanu", session=s)
+    assert inv["invoice_number"] == "HASH/2026-27/0001"
+    t = inv["totals"]
+    assert t["total"] == 8 and t["taxable"] == 6.78 and round(t["cgst"] + t["sgst"] + t["igst"], 2) == 1.22
+    quiet = row(cafe_payouts.eod_overview(DAY, session=s), 5)
+    assert quiet["status"] == "invoiced" and quiet["due_now"] == 0
+    cafe_invoices.void_invoice(inv["id"], "Wrong period", "bhanu", session=s)
+    assert row(cafe_payouts.eod_overview(DAY, session=s), 5)["due_now"] == -8
+    again = cafe_invoices.create_invoice(5, DAY, DAY, "bhanu", session=s)
+    assert again["invoice_number"] == "HASH/2026-27/0002"
+    with pytest.raises(PayoutError):
+        cafe_invoices.update_profile({"gstin": "bad"}, "bhanu", session=s)

@@ -10,7 +10,7 @@ from datetime import date, datetime
 from flask import Blueprint, current_app, jsonify, request
 
 from controllers.super_admin_controller import require_super_admin
-from services import cafe_payouts
+from services import cafe_invoices, cafe_payouts
 from services.cafe_payouts import PayoutError
 
 cafe_payouts_bp = Blueprint("cafe_payouts", __name__)
@@ -139,6 +139,108 @@ def payouts_run_now():
             raise PayoutError("You can't pay out a future day.")
         summary = cafe_payouts.run_auto_payout(day, _actor(data), [int(i) for i in ids] if ids else None, trigger="admin")
         return jsonify({"success": True, "result": summary}), 200
+    except Exception as exc:
+        return _fail(exc)
+
+
+# --------------------------------------------------------------------------- invoices (cafe owes Hash)
+
+
+def _vendor_arg(raw, required=False):
+    if raw in (None, ""):
+        if required:
+            raise PayoutError("vendor_id is required")
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise PayoutError("vendor_id must be a number")
+
+
+def _period(source):
+    today = cafe_payouts.now_ist().date()
+    period_to = _day(source.get("to")) if source.get("to") else today
+    period_from = _day(source.get("from")) if source.get("from") else period_to.replace(day=1)
+    return period_from, period_to
+
+
+@cafe_payouts_bp.route("/admin/invoices", methods=["GET"])
+@require_super_admin
+def invoices_list():
+    try:
+        return jsonify({"success": True, **cafe_invoices.list_invoices(_vendor_arg(request.args.get("vendor_id")), request.args.get("status"))}), 200
+    except Exception as exc:
+        return _fail(exc)
+
+
+@cafe_payouts_bp.route("/admin/invoices/unbilled", methods=["GET"])
+@require_super_admin
+def invoices_unbilled():
+    """Fees cafes owe Hash that are not invoiced yet. With vendor_id: a draft invoice."""
+    try:
+        period_from, period_to = _period(request.args)
+        return jsonify({"success": True, **cafe_invoices.unbilled(period_from, period_to, _vendor_arg(request.args.get("vendor_id")))}), 200
+    except Exception as exc:
+        return _fail(exc)
+
+
+@cafe_payouts_bp.route("/admin/invoices", methods=["POST"])
+@require_super_admin
+def invoices_create():
+    data = request.get_json(silent=True) or {}
+    try:
+        period_from, period_to = _period(data)
+        expected = data.get("expected_total")
+        due_days = data.get("due_days")
+        invoice = cafe_invoices.create_invoice(
+            _vendor_arg(data.get("vendor_id"), required=True), period_from, period_to, _actor(data),
+            notes=data.get("notes"), due_days=int(due_days) if due_days not in (None, "") else None,
+            expected_total=float(expected) if expected not in (None, "") else None,
+        )
+        return jsonify({"success": True, "invoice": invoice}), 201
+    except Exception as exc:
+        return _fail(exc)
+
+
+@cafe_payouts_bp.route("/admin/invoices/<int:invoice_id>", methods=["GET"])
+@require_super_admin
+def invoices_get(invoice_id):
+    try:
+        return jsonify({"success": True, "invoice": cafe_invoices.get_invoice(invoice_id)}), 200
+    except Exception as exc:
+        return _fail(exc)
+
+
+@cafe_payouts_bp.route("/admin/invoices/<int:invoice_id>/mark-paid", methods=["POST"])
+@require_super_admin
+def invoices_mark_paid(invoice_id):
+    data = request.get_json(silent=True) or {}
+    try:
+        invoice = cafe_invoices.mark_invoice_paid(invoice_id, data.get("reference"), data.get("mode") or "BANK", _actor(data))
+        return jsonify({"success": True, "invoice": invoice}), 200
+    except Exception as exc:
+        return _fail(exc)
+
+
+@cafe_payouts_bp.route("/admin/invoices/<int:invoice_id>/void", methods=["POST"])
+@require_super_admin
+def invoices_void(invoice_id):
+    data = request.get_json(silent=True) or {}
+    try:
+        return jsonify({"success": True, "invoice": cafe_invoices.void_invoice(invoice_id, data.get("reason"), _actor(data))}), 200
+    except Exception as exc:
+        return _fail(exc)
+
+
+@cafe_payouts_bp.route("/admin/invoices/profile", methods=["GET", "PUT"])
+@require_super_admin
+def invoices_profile():
+    try:
+        if request.method == "GET":
+            cafe_payouts.ensure_tables()
+            return jsonify({"success": True, "profile": cafe_invoices.profile()}), 200
+        data = request.get_json(silent=True) or {}
+        return jsonify({"success": True, "profile": cafe_invoices.update_profile(data, _actor(data))}), 200
     except Exception as exc:
         return _fail(exc)
 

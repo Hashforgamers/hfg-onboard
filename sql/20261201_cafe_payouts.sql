@@ -53,3 +53,55 @@ CREATE TABLE IF NOT EXISTS cafe_razorpayx_accounts (
     bank_fingerprint VARCHAR(64) NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- The booking status a payout changed (Hash-collected bookings go from pending to
+-- completed when the payout succeeds), so undoing the payout can put it back.
+ALTER TABLE cafe_payout_items ADD COLUMN IF NOT EXISTS prev_settlement_status VARCHAR(50);
+
+-- Invoice letterhead: Hash legal name, address, GSTIN, payment details, GST rate, prefix.
+ALTER TABLE cafe_payout_settings ADD COLUMN IF NOT EXISTS invoice_profile JSONB;
+
+-- Invoices for platform fees a cafe owes Hash on bookings the cafe collected itself.
+-- Fees on an open or paid invoice are no longer netted from payouts.
+CREATE TABLE IF NOT EXISTS cafe_fee_invoices (
+    id SERIAL PRIMARY KEY,
+    invoice_number VARCHAR(40) NOT NULL UNIQUE,
+    fiscal_year VARCHAR(9) NOT NULL,
+    seq INTEGER NOT NULL,
+    vendor_id INTEGER NOT NULL,
+    period_from DATE NOT NULL,
+    period_to DATE NOT NULL,
+    issue_date DATE NOT NULL,
+    due_date DATE NOT NULL,
+    status VARCHAR(10) NOT NULL DEFAULT 'ISSUED',
+    total NUMERIC(12, 2) NOT NULL,
+    gst_rate NUMERIC(5, 2) NOT NULL DEFAULT 0,
+    amount_paid NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    paid_at TIMESTAMP,
+    paid_reference VARCHAR(60),
+    paid_mode VARCHAR(10),
+    void_reason TEXT,
+    notes TEXT,
+    issuer JSONB NOT NULL,
+    cafe JSONB NOT NULL,
+    created_by VARCHAR(120) NOT NULL DEFAULT 'super_admin',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS cafe_fee_invoices_vendor ON cafe_fee_invoices(vendor_id, status);
+
+CREATE TABLE IF NOT EXISTS cafe_fee_invoice_items (
+    invoice_id INTEGER NOT NULL REFERENCES cafe_fee_invoices(id) ON DELETE CASCADE,
+    transaction_id INTEGER NOT NULL,
+    vendor_id INTEGER NOT NULL,
+    line_date DATE NOT NULL,
+    line_time VARCHAR(5),
+    booking_id INTEGER,
+    customer VARCHAR(255),
+    description VARCHAR(255),
+    payment VARCHAR(120),
+    booking_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    fee NUMERIC(12, 2) NOT NULL,
+    PRIMARY KEY (invoice_id, transaction_id)
+);
+CREATE INDEX IF NOT EXISTS cafe_fee_invoice_items_tx ON cafe_fee_invoice_items(transaction_id);

@@ -42,6 +42,11 @@ EOD_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 RZP_SUCCESS = {"processed"}
 RZP_FAILED = {"reversed", "cancelled", "rejected", "failed"}
 LOCK_NAMESPACE = 7_301_000_000  # advisory lock key space for per-cafe payout locks
+# Booking statuses that still read as "pending" on the cafe dashboard.
+PENDING_BOOKING_STATUSES = ["", "pending", "due", "unpaid"]
+SETTLED_BOOKING_STATUS = "completed"
+# Link kinds: a payout (SUCCESS / PENDING) or a fee invoice (INVOICED open, INVOICE_PAID paid).
+SETTLED_LINKS = {"SUCCESS", "INVOICE_PAID"}
 SQL_FILE = Path(__file__).resolve().parents[1] / "sql" / "20261201_cafe_payouts.sql"
 
 class PayoutError(ValueError):
@@ -99,8 +104,41 @@ def ensure_tables(session=None) -> None:
         if lines:
             s.execute(text("\n".join(lines)))
     s.execute(text("INSERT INTO cafe_payout_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING"))
+    # Payouts recorded before booking statuses were synced: settle their bookings too.
+    _settle_bookings(s)
     s.commit()
     _tables_ready = True
+
+
+def _settle_bookings(s, payout_id: Optional[int] = None) -> int:
+    """Hash-collected bookings covered by a successful payout read "completed" on the
+    cafe dashboard (its Pending card and Settlement Status column use this column).
+    Cafe-collected bookings are left alone: their pending means the gamer still owes the cafe."""
+    scope = "AND i.payout_transaction_id = :p" if payout_id else ""
+    params = {"pend": PENDING_BOOKING_STATUSES, "p": payout_id, "done": SETTLED_BOOKING_STATUS}
+    s.execute(text(f"""
+        UPDATE cafe_payout_items i SET prev_settlement_status = COALESCE(t.settlement_status, '')
+        FROM transactions t, payout_transactions p
+        WHERE t.id = i.transaction_id AND p.id = i.payout_transaction_id AND p.status = 'SUCCESS'
+          AND i.amount > 0 AND i.prev_settlement_status IS NULL
+          AND lower(COALESCE(t.settlement_status, '')) = ANY(:pend) {scope}
+    """), params)
+    return s.execute(text(f"""
+        UPDATE transactions t SET settlement_status = :done
+        FROM cafe_payout_items i JOIN payout_transactions p ON p.id = i.payout_transaction_id
+        WHERE t.id = i.transaction_id AND p.status = 'SUCCESS' AND i.prev_settlement_status IS NOT NULL
+          AND lower(COALESCE(t.settlement_status, '')) = ANY(:pend) {scope}
+    """), params).rowcount or 0
+
+
+def _unsettle_bookings(s, payout_id: int) -> None:
+    """Undo _settle_bookings for one payout (it was undone or failed)."""
+    s.execute(text("""
+        UPDATE transactions t SET settlement_status = i.prev_settlement_status
+        FROM cafe_payout_items i
+        WHERE i.payout_transaction_id = :p AND t.id = i.transaction_id AND i.prev_settlement_status IS NOT NULL
+          AND lower(COALESCE(t.settlement_status, '')) = :done
+    """), {"p": payout_id, "done": SETTLED_BOOKING_STATUS})
 
 
 _tx_columns_cache: Optional[set] = None
@@ -165,11 +203,29 @@ def _load_links(session, vendor_ids: Optional[Iterable[int]] = None) -> Dict[int
         where += " AND i.vendor_id = ANY(:vids)"
         params["vids"] = [int(v) for v in vendor_ids]
     rows = session.execute(text(f"""
-        SELECT i.transaction_id, i.payout_transaction_id, p.status, p.utr_number
+        SELECT i.transaction_id, i.payout_transaction_id, p.status, p.utr_number, NULL::int AS invoice_id,
+               NULL::text AS invoice_number
         FROM cafe_payout_items i JOIN payout_transactions p ON p.id = i.payout_transaction_id
         WHERE {where}
     """), params).mappings().all()
-    return {int(r["transaction_id"]): dict(r) for r in rows}
+    links = {int(r["transaction_id"]): dict(r) for r in rows}
+    # Fees billed on an open or paid invoice are collected through the invoice, not netted from payouts.
+    inv_where = "v.status IN ('ISSUED', 'PAID')"
+    if vendor_ids is not None:
+        inv_where += " AND v.vendor_id = ANY(:vids)"
+    for r in session.execute(text(f"""
+        SELECT ii.transaction_id, v.id AS invoice_id, v.invoice_number, v.status, v.paid_reference
+        FROM cafe_fee_invoice_items ii JOIN cafe_fee_invoices v ON v.id = ii.invoice_id
+        WHERE {inv_where}
+    """), params).mappings().all():
+        tid = int(r["transaction_id"])
+        if tid in links:
+            continue
+        links[tid] = {"transaction_id": tid, "payout_transaction_id": None,
+                      "status": "INVOICE_PAID" if r["status"] == "PAID" else "INVOICED",
+                      "utr_number": r["paid_reference"], "invoice_id": int(r["invoice_id"]),
+                      "invoice_number": r["invoice_number"]}
+    return links
 
 
 def _load_payouts(session, vendor_ids: Optional[Iterable[int]] = None, limit: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -265,8 +321,20 @@ def _payout_ist_day(p: Dict[str, Any]) -> Optional[date]:
 # --------------------------------------------------------------------------- overview
 
 
+def _load_invoices(session, vendor_ids: Optional[Iterable[int]] = None) -> List[Dict[str, Any]]:
+    params: Dict[str, Any] = {}
+    where = "status IN ('ISSUED', 'PAID')"
+    if vendor_ids is not None:
+        where += " AND vendor_id = ANY(:vids)"
+        params["vids"] = [int(v) for v in vendor_ids]
+    return [dict(r) for r in session.execute(text(f"""
+        SELECT id, vendor_id, invoice_number, status, total, amount_paid, due_date FROM cafe_fee_invoices
+        WHERE {where} ORDER BY id DESC
+    """), params).mappings().all()]
+
+
 def _vendor_rollup(day: date, rows: List[Dict[str, Any]], links: Dict[int, Dict[str, Any]],
-                   payouts: List[Dict[str, Any]]) -> Dict[str, Any]:
+                   payouts: List[Dict[str, Any]], invoices: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     day_rows = [r for r in rows if r["local_day"] == day]
     bookings = {r["booking_id"] for r in day_rows if r.get("booking_id") is not None}
     other_sales = sum(1 for r in day_rows if r.get("booking_id") is None)
@@ -274,10 +342,11 @@ def _vendor_rollup(day: date, rows: List[Dict[str, Any]], links: Dict[int, Dict[
     paid_day = processing_day = 0.0
     for r in day_rows:
         link = links.get(int(r["id"]))
-        if link and link["status"] == "SUCCESS":
+        if link and link["status"] in SETTLED_LINKS:
             paid_day += r["owes"]
-        elif link:
+        elif link and link["status"] == "PENDING":
             processing_day += r["owes"]
+    invoiced_open = sum(r["owes"] for r in rows if (links.get(int(r["id"])) or {}).get("status") == "INVOICED")
 
     unpaid = [r for r in rows if int(r["id"]) not in links and abs(r["owes"]) >= 0.005]
     due_now = sum(r["owes"] for r in unpaid)
@@ -287,6 +356,12 @@ def _vendor_rollup(day: date, rows: List[Dict[str, Any]], links: Dict[int, Dict[
     # Balance as of now: everything owed up to this day minus every payout made so far.
     success_to_date = sum(money(p["amount"]) for p in payouts if p["status"] == "SUCCESS")
     processing_now = sum(money(p["amount"]) for p in payouts if p["status"] == "PENDING")
+    invoices_paid = sum(money(v.get("amount_paid")) for v in (invoices or []) if v.get("status") == "PAID")
+    # Payouts made on this day, whichever bookings they covered (an EOD payout usually
+    # clears earlier days too).
+    day_payouts = [p for p in payouts if _payout_ist_day(p) == day or (p.get("settlement_date") == day and p["status"] != "FAILED")]
+    paid_today = [p for p in day_payouts if p["status"] == "SUCCESS" and _payout_ist_day(p) == day]
+    last_paid = next((p for p in payouts if p["status"] == "SUCCESS"), None)
 
     payable_day = sum(r["owes"] for r in day_rows)
     if processing_now > 0.005:
@@ -295,6 +370,10 @@ def _vendor_rollup(day: date, rows: List[Dict[str, Any]], links: Dict[int, Dict[
         status = "due"
     elif due_now < -0.005:
         status = "recover"
+    elif invoiced_open < -0.005:
+        status = "invoiced"
+    elif paid_today:
+        status = "paid"
     elif day_rows:
         status = "paid" if any(int(r["id"]) in links for r in day_rows) else "settled"
     else:
@@ -315,11 +394,16 @@ def _vendor_rollup(day: date, rows: List[Dict[str, Any]], links: Dict[int, Dict[
         "carried_forward_count": len(carried),
         "due_now": r2(due_now),
         "due_now_count": len(unpaid),
-        "ledger_balance": r2(payable_to_date - success_to_date - processing_now),
+        "ledger_balance": r2(payable_to_date - success_to_date - processing_now + invoices_paid),
         "processing": r2(processing_now),
+        "invoiced_open": r2(-invoiced_open),
+        "open_invoices": [{"id": v["id"], "invoice_number": v["invoice_number"], "total": r2(money(v["total"])),
+                           "due_date": _iso(v.get("due_date"))} for v in (invoices or []) if v.get("status") == "ISSUED"],
+        "paid_today": r2(sum(money(p["amount"]) for p in paid_today)),
+        "paid_today_count": len(paid_today),
+        "last_paid": _payout_payload(last_paid) if last_paid else None,
         "status": status,
-        "day_payouts": [_payout_payload(p) for p in payouts if p.get("settlement_date") == day
-                        or (_payout_ist_day(p) == day and not p.get("settlement_date"))],
+        "day_payouts": [_payout_payload(p) for p in day_payouts],
     }
 
 
@@ -329,6 +413,9 @@ def eod_overview(day: date, include_idle: bool = False, session=None) -> Dict[st
     tx_rows = _load_transactions(s, day)
     links = _load_links(s)
     payouts = _load_payouts(s)
+    invoices_by_vendor: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for v in _load_invoices(s):
+        invoices_by_vendor[int(v["vendor_id"])].append(v)
 
     by_vendor: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     for r in tx_rows:
@@ -341,14 +428,15 @@ def eod_overview(day: date, include_idle: bool = False, session=None) -> Dict[st
     vendors = _load_vendors(s, vendor_ids)
     items = []
     for vid in sorted(vendor_ids):
-        roll = _vendor_rollup(day, by_vendor.get(vid, []), links, payouts_by_vendor.get(vid, []))
-        if not include_idle and roll["transactions"] == 0 and abs(roll["due_now"]) < 0.005 and not roll["day_payouts"] and roll["processing"] < 0.005:
+        roll = _vendor_rollup(day, by_vendor.get(vid, []), links, payouts_by_vendor.get(vid, []), invoices_by_vendor.get(vid, []))
+        if (not include_idle and roll["transactions"] == 0 and abs(roll["due_now"]) < 0.005 and not roll["day_payouts"]
+                and roll["processing"] < 0.005 and roll["invoiced_open"] < 0.005):
             continue
         vendor = vendors.get(vid, {"cafe_name": None})
         items.append({"vendor_id": vid, "cafe_name": vendor.get("cafe_name") or f"Cafe #{vid}",
                       "bank": _bank_payload(vendor), **roll})
 
-    order = {"due": 0, "recover": 1, "processing": 2, "paid": 3, "settled": 4, "nothing_due": 5}
+    order = {"due": 0, "recover": 1, "processing": 2, "invoiced": 3, "paid": 4, "settled": 5, "nothing_due": 6}
     items.sort(key=lambda x: (order.get(x["status"], 9), -x["due_now"], x["cafe_name"].lower()))
 
     def total(key):
@@ -368,6 +456,10 @@ def eod_overview(day: date, include_idle: bool = False, session=None) -> Dict[st
             "app_fee": total("app_fee"),
             "payable_for_day": total("payable_for_day"),
             "paid_for_day": total("paid_for_day"),
+            "paid_today": total("paid_today"),
+            "paid_today_count": sum(i["paid_today_count"] for i in items),
+            "cafes_paid_today": sum(1 for i in items if i["paid_today_count"]),
+            "invoiced_open": total("invoiced_open"),
             "due_now": r2(sum(i["due_now"] for i in items if i["due_now"] > 0)),
             "to_recover": r2(-sum(i["due_now"] for i in items if i["due_now"] < 0)),
             "processing": total("processing"),
@@ -375,6 +467,9 @@ def eod_overview(day: date, include_idle: bool = False, session=None) -> Dict[st
         "rows": items,
         "auto_payout": public_settings(s)["auto_payout"],
     }
+
+
+LINE_STATUS = {"SUCCESS": "paid", "PENDING": "processing", "INVOICED": "invoiced", "INVOICE_PAID": "invoice_paid"}
 
 
 def vendor_detail(vendor_id: int, day: date, session=None) -> Dict[str, Any]:
@@ -386,13 +481,15 @@ def vendor_detail(vendor_id: int, day: date, session=None) -> Dict[str, Any]:
     rows = _load_transactions(s, day, [vendor_id])
     links = _load_links(s, [vendor_id])
     payouts = _load_payouts(s, [vendor_id])
-    roll = _vendor_rollup(day, rows, links, payouts)
+    roll = _vendor_rollup(day, rows, links, payouts, _load_invoices(s, [vendor_id]))
 
+    # Payouts made on this day: show the bookings they covered, even from earlier days.
+    day_payout_ids = {p["id"] for p in roll["day_payouts"]}
     lines = []
     for r in rows:
         link = links.get(int(r["id"]))
-        if r["local_day"] != day and link is not None:
-            continue  # earlier days only show what is still unpaid
+        if r["local_day"] != day and link is not None and link.get("payout_transaction_id") not in day_payout_ids:
+            continue  # earlier days only show what is still unpaid or paid on this day
         if r["local_day"] != day and abs(r["owes"]) < 0.005:
             continue
         lines.append({
@@ -408,10 +505,13 @@ def vendor_detail(vendor_id: int, day: date, session=None) -> Dict[str, Any]:
             "gross": r2(money(r["amount"])),
             "app_fee": r2(money(r.get("app_fee_amount"))),
             "hash_owes": r2(r["owes"]),
-            "payout_status": ("paid" if link["status"] == "SUCCESS" else "processing") if link
+            "payout_status": LINE_STATUS[link["status"]] if link
             else ("unpaid" if abs(r["owes"]) >= 0.005 else "nothing_due"),
             "payout_id": link["payout_transaction_id"] if link else None,
+            "invoice_id": link.get("invoice_id") if link else None,
+            "invoice_number": link.get("invoice_number") if link else None,
             "utr": link["utr_number"] if link else None,
+            "booking_status": r.get("settlement_status"),
         })
     lines.sort(key=lambda x: (x["day"], x["time"], x["transaction_id"]))
     return {
@@ -496,12 +596,14 @@ def mark_paid(vendor_id: int, day: date, utr: str, transfer_mode: str, actor: st
         if expected_amount is not None and abs(float(expected_amount) - amount) > 0.009:
             raise PayoutError(f"The amount due changed to ₹{amount:,.2f}. Refresh and check before marking paid.", 409)
         payout_id = _insert_payout(s, vendor_id, day, amount, transfer_mode, "SUCCESS", utr, remarks, "manual", actor, rows)
+        settled = _settle_bookings(s, payout_id)
         s.commit()
     except Exception:
         s.rollback()
         raise
     return {"payout_id": payout_id, "vendor_id": vendor_id, "amount": amount, "utr": utr,
-            "transfer_mode": transfer_mode, "booking_count": len(rows), "date": day.isoformat()}
+            "transfer_mode": transfer_mode, "booking_count": len(rows), "date": day.isoformat(),
+            "bookings_settled": int(settled)}
 
 
 def void_payout(payout_id: int, reason: str, actor: str, session=None) -> Dict[str, Any]:
@@ -528,6 +630,7 @@ def void_payout(payout_id: int, reason: str, actor: str, session=None) -> Dict[s
         """), {"id": payout_id, "n": note, "now": now_ist()})
         s.execute(text("UPDATE cafe_payout_details SET failure_reason = :n, updated_at = now() WHERE payout_transaction_id = :id"),
                   {"id": payout_id, "n": note})
+        _unsettle_bookings(s, payout_id)
         released = s.execute(text("DELETE FROM cafe_payout_items WHERE payout_transaction_id = :id"), {"id": payout_id}).rowcount
         s.commit()
     except Exception:
@@ -700,6 +803,7 @@ def _apply_razorpay_status(s, payout_id: int, entity: Dict[str, Any]) -> str:
     if rzp_status in RZP_SUCCESS:
         s.execute(text("UPDATE payout_transactions SET status = 'SUCCESS', utr_number = COALESCE(:u, utr_number), payout_date = :now, updated_at = :now WHERE id = :id"),
                   {"u": utr, "id": payout_id, "now": now_ist()})
+        _settle_bookings(s, payout_id)
         final = "SUCCESS"
     elif rzp_status in RZP_FAILED:
         reason = ((entity.get("status_details") or {}).get("description") or entity.get("failure_reason") or rzp_status)
@@ -707,6 +811,7 @@ def _apply_razorpay_status(s, payout_id: int, entity: Dict[str, Any]) -> str:
                   {"r": f"RazorpayX {rzp_status}: {reason}"[:300], "id": payout_id, "now": now_ist()})
         s.execute(text("UPDATE cafe_payout_details SET failure_reason = :r WHERE payout_transaction_id = :id"),
                   {"r": str(reason)[:500], "id": payout_id})
+        _unsettle_bookings(s, payout_id)
         s.execute(text("DELETE FROM cafe_payout_items WHERE payout_transaction_id = :id"), {"id": payout_id})
         final = "FAILED"
     else:
