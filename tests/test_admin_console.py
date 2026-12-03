@@ -63,7 +63,9 @@ def test_render_fills_placeholders_and_drops_unknowns():
 
 SCHEMA = """
 DROP TABLE IF EXISTS admin_email_log, admin_email_templates, admin_email_settings, admin_followups, admin_audit_log,
-    admin_sessions, admin_users, onboarding_leads, documents, vendor_statuses, contact_info, vendor_accounts, vendors CASCADE;
+    admin_sessions, admin_users, onboarding_leads, documents, vendor_statuses, contact_info, vendor_accounts, vendors,
+    subscriptions CASCADE;
+DROP TYPE IF EXISTS subscriptionstatus;
 CREATE TABLE vendor_accounts (id SERIAL PRIMARY KEY, email VARCHAR(255));
 CREATE TABLE vendors (id INTEGER PRIMARY KEY, cafe_name TEXT, owner_name TEXT, account_id INTEGER, timing_id INTEGER, created_at TIMESTAMP DEFAULT now());
 CREATE TABLE vendor_statuses (id SERIAL PRIMARY KEY, vendor_id INTEGER, status TEXT, updated_at TIMESTAMP DEFAULT now());
@@ -186,6 +188,16 @@ def test_summary_and_queue(s):
     # With opening hours (and no subscriptions table, as the app treats it) the active cafe is live.
     s.execute(text("UPDATE vendors SET timing_id = 1"))
     assert admin_console.summary(session=s)["cafes"]["live"] == 1
+    # Production stores the plan status as a Postgres enum: a cafe needs an effective plan to be live.
+    s.execute(text("CREATE TYPE subscriptionstatus AS ENUM ('trialing', 'active', 'past_due', 'canceled', 'expired')"))
+    s.execute(text("CREATE TABLE subscriptions (id SERIAL PRIMARY KEY, vendor_id INTEGER, status subscriptionstatus NOT NULL, "
+                   "current_period_start TIMESTAMPTZ NOT NULL DEFAULT now(), current_period_end TIMESTAMPTZ NOT NULL, "
+                   "created_at TIMESTAMPTZ NOT NULL DEFAULT now())"))
+    assert admin_console.summary(session=s)["cafes"]["live"] == 0
+    s.execute(text("INSERT INTO subscriptions (vendor_id, status, current_period_end) "
+                   "SELECT vendor_id, 'active', now() + interval '30 days' FROM vendor_statuses WHERE status = 'active'"))
+    assert admin_console.summary(session=s)["cafes"]["live"] == 1
+    s.execute(text("DROP TABLE subscriptions; DROP TYPE subscriptionstatus"))
     # An older, replaced upload of the same document type does not count again.
     s.execute(text("INSERT INTO documents (vendor_id, document_type, status, uploaded_at) "
                    "SELECT vendor_id, document_type, 'rejected', uploaded_at - interval '30 days' FROM documents WHERE vendor_id = 2"))
