@@ -11,7 +11,7 @@ from typing import Any, Optional, Dict, List
 import requests
 from flask import current_app
 from flask_mail import Message
-from sqlalchemy import and_, bindparam, case, func, inspect, or_, text
+from sqlalchemy import String, and_, bindparam, case, cast, func, inspect, or_, text
 from werkzeug.security import generate_password_hash
 
 from db.extensions import db, mail
@@ -470,7 +470,16 @@ class SuperAdminService:
         verified_only=False,
         subscription_state=None,
         inactive_over_days: Optional[int] = None,
+        lite: bool = False,
+        stage: Optional[str] = None,
+        sort: Optional[str] = None,
     ):
+        """Cafes for the console, one page at a time.
+
+        ``lite`` skips the per-cafe calls to the dashboard service (two HTTP requests per
+        cafe) and the credential lookups, and reads plans from the subscriptions table.
+        The console list uses it; the cafe drawer loads full detail on demand.
+        """
         latest_status = SuperAdminService._latest_status_subquery()
 
         total_docs_subq = (
@@ -526,6 +535,17 @@ class SuperAdminService:
         if status:
             query = query.filter(func.lower(func.coalesce(latest_status.c.status, "")) == status.lower())
 
+        stage_statuses = {
+            "onboarding": ("pending_verification", "pending", "submitted", ""),
+            "onboarded": ("active",),
+            "paused": ("suspended", "inactive"),
+            "rejected": ("rejected",),
+        }.get((stage or "").strip().lower())
+        if stage_statuses:
+            query = query.filter(func.lower(func.coalesce(latest_status.c.status, "")).in_(stage_statuses))
+        if (stage or "").strip().lower() == "documents":
+            query = query.filter(verified_docs_subq < total_docs_subq)
+
         if verified_only:
             query = query.filter(verified_docs_subq == total_docs_subq, total_docs_subq > 0)
 
@@ -537,12 +557,20 @@ class SuperAdminService:
                     Vendor.owner_name.ilike(pattern),
                     ContactInfo.email.ilike(pattern),
                     ContactInfo.phone.ilike(pattern),
+                    PhysicalAddress.addressLine2.ilike(pattern),
+                    PhysicalAddress.state.ilike(pattern),
+                    cast(Vendor.id, String) == search.strip(),
                 )
             )
 
         total = query.count()
+        ordering = {
+            "name": (func.lower(Vendor.cafe_name).asc(), Vendor.id.asc()),
+            "oldest": (Vendor.created_at.asc(), Vendor.id.asc()),
+            "updated": (latest_status.c.status_updated_at.desc().nullslast(), Vendor.id.desc()),
+        }.get((sort or "").strip().lower(), (Vendor.created_at.desc(), Vendor.id.desc()))
         rows = (
-            query.order_by(Vendor.created_at.desc(), Vendor.id.desc())
+            query.order_by(*ordering)
             .offset((page - 1) * per_page)
             .limit(per_page)
             .all()
@@ -550,11 +578,14 @@ class SuperAdminService:
 
         vendor_ids = [int(row.vendor_id) for row in rows]
         subscription_map = SuperAdminService._subscription_snapshot_map(vendor_ids)
-        subscription_map.update(SuperAdminService._dashboard_subscription_snapshot_map(vendor_ids))
-        pin_map = SuperAdminService._vendor_pin_map(vendor_ids)
-        password_map = SuperAdminService._password_snapshot_map(vendor_ids)
+        if lite:
+            pin_map, password_map, notice_map = {}, {}, {}
+        else:
+            subscription_map.update(SuperAdminService._dashboard_subscription_snapshot_map(vendor_ids))
+            pin_map = SuperAdminService._vendor_pin_map(vendor_ids)
+            password_map = SuperAdminService._password_snapshot_map(vendor_ids)
+            notice_map = SuperAdminService._deactivation_notice_summary_map(vendor_ids)
         team_map = SuperAdminService._team_snapshot_map(vendor_ids)
-        notice_map = SuperAdminService._deactivation_notice_summary_map(vendor_ids)
 
         vendors = []
         for row in rows:

@@ -9,7 +9,7 @@ from datetime import date, datetime
 
 from flask import Blueprint, current_app, jsonify, request
 
-from controllers.super_admin_controller import require_super_admin
+from controllers.super_admin_controller import current_admin, require_super_admin
 from services import cafe_invoices, cafe_payouts
 from services.cafe_payouts import PayoutError
 
@@ -26,7 +26,8 @@ def _day(raw, default_today=True):
 
 
 def _actor(data=None):
-    raw = (data or {}).get("actor") or request.headers.get("X-Admin-Actor") or "super_admin"
+    member = current_admin()
+    raw = (member or {}).get("email") or (data or {}).get("actor") or request.headers.get("X-Admin-Actor") or "super_admin"
     return str(raw).strip()[:120] or "super_admin"
 
 

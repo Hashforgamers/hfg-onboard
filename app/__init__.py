@@ -17,6 +17,7 @@ from controllers.collaborator_controller import collaborator_bp
 from controllers.order_controller import order_bp
 from controllers.onboarding_leads_controller import onboarding_leads_bp
 from controllers.cafe_payouts_controller import cafe_payouts_bp
+from controllers.admin_console_controller import admin_console_bp
 
 
 def _is_insecure_secret(value: str, placeholders: set[str]) -> bool:
@@ -57,7 +58,7 @@ def create_app():
         app,
         resources={r"/*": {"origins": "*"}},
         methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-        allow_headers=['Content-Type', 'Authorization', 'X-Admin-Key', 'X-Client-Source'],
+        allow_headers=['Content-Type', 'Authorization', 'X-Admin-Key', 'X-Client-Source', 'X-Admin-Session', 'X-Admin-Actor'],
         supports_credentials=False,
         expose_headers=['Content-Type', 'Authorization', 'X-Request-Id'],
         max_age=3600
@@ -77,6 +78,7 @@ def create_app():
     app.register_blueprint(order_bp, url_prefix='/api')
     app.register_blueprint(onboarding_leads_bp, url_prefix='/api')
     app.register_blueprint(cafe_payouts_bp, url_prefix='/api')
+    app.register_blueprint(admin_console_bp, url_prefix='/api')
 
     # Configure logging
     debug_mode = os.getenv("DEBUG_MODE", "false").lower() == "true"
