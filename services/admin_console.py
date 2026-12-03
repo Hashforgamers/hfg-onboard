@@ -112,9 +112,13 @@ def _pagination(page, per_page, total):
 def summary(session=None) -> dict:
     s = _session(session)
     ensure_tables(s)
+    from services.cafe_listing import LATEST_DOCUMENTS_SQL, has_subscriptions, live_sql
+    live = live_sql("v", "ls.status", has_subscriptions(s))
     cafes = s.execute(text(f"""
         WITH ls AS ({LATEST_STATUS_SQL})
         SELECT COUNT(*) AS total,
+               COUNT(*) FILTER (WHERE {live}) AS live,
+               COUNT(*) FILTER (WHERE ls.status = 'active' AND NOT {live}) AS hidden,
                COUNT(*) FILTER (WHERE ls.status = 'active') AS active,
                COUNT(*) FILTER (WHERE COALESCE(ls.status, '') = ANY(:onb)) AS onboarding,
                COUNT(*) FILTER (WHERE ls.status IN ('suspended', 'inactive')) AS paused,
@@ -123,11 +127,11 @@ def summary(session=None) -> dict:
                COUNT(*) FILTER (WHERE ls.status = 'active' AND ls.updated_at >= date_trunc('month', now())) AS live_this_month
         FROM vendors v LEFT JOIN ls ON ls.vendor_id = v.id
     """), {"onb": list(ONBOARDING_STATUSES)}).mappings().one()
-    docs = s.execute(text("""
+    docs = s.execute(text(f"""
         SELECT COUNT(DISTINCT vendor_id) FILTER (WHERE COALESCE(lower(status), '') = ANY(:review)) AS cafes_to_review,
                COUNT(*) FILTER (WHERE COALESCE(lower(status), '') = ANY(:review)) AS documents_to_review,
                COUNT(DISTINCT vendor_id) FILTER (WHERE lower(status) = 'rejected') AS cafes_awaiting_reupload
-        FROM documents
+        FROM ({LATEST_DOCUMENTS_SQL}) d
     """), {"review": list(REVIEW_DOC_STATUSES)}).mappings().one()
     followups = s.execute(text("""
         SELECT COUNT(*) FILTER (WHERE status = 'open') AS open,
@@ -189,6 +193,7 @@ def verification_queue(page=1, per_page=20, filter_by="needs_review", search="",
     if search:
         search_sql = "AND (v.cafe_name ILIKE :q OR v.owner_name ILIKE :q OR CAST(v.id AS TEXT) = :raw)"
         params.update(q=f"%{search.strip()}%", raw=search.strip())
+    from services.cafe_listing import LATEST_DOCUMENTS_SQL
     base = f"""
         WITH ls AS ({LATEST_STATUS_SQL}),
         q AS (
@@ -199,7 +204,7 @@ def verification_queue(page=1, per_page=20, filter_by="needs_review", search="",
                    COUNT(*) FILTER (WHERE lower(d.status) = 'rejected') AS documents_rejected,
                    MIN(d.uploaded_at) FILTER (WHERE COALESCE(lower(d.status), '') = ANY(:review)) AS oldest_upload,
                    MAX(d.uploaded_at) AS last_upload
-            FROM vendors v JOIN documents d ON d.vendor_id = v.id LEFT JOIN ls ON ls.vendor_id = v.id
+            FROM vendors v JOIN ({LATEST_DOCUMENTS_SQL}) d ON d.vendor_id = v.id LEFT JOIN ls ON ls.vendor_id = v.id
             WHERE TRUE {search_sql}
             GROUP BY v.id, v.cafe_name, v.owner_name, v.created_at, ls.status
             HAVING {having}

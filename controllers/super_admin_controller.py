@@ -256,6 +256,17 @@ def update_vendor_status(vendor_id):
         return jsonify({"success": False, "message": f"Failed to update status: {exc}"}), 500
 
 
+@super_admin_bp.route('/admin/vendors/bulk-status', methods=['POST'])
+@require_super_admin
+def bulk_update_vendor_status():
+    data = request.get_json(silent=True) or {}
+    ok, message, count = SuperAdminService.bulk_update_status(
+        data.get('vendor_ids'), (data.get('status') or '').strip().lower(), changed_by=_actor_email('super_admin'))
+    if not ok:
+        return jsonify({"success": False, "message": message}), 400
+    return jsonify({"success": True, "message": message, "updated": count}), 200
+
+
 @super_admin_bp.route('/admin/vendors/<int:vendor_id>/documents/verify', methods=['POST'])
 @require_super_admin
 def verify_vendor_documents(vendor_id):
@@ -266,13 +277,29 @@ def verify_vendor_documents(vendor_id):
     if not isinstance(document_ids, list) or not document_ids:
         return jsonify({"success": False, "message": "document_ids must be a non-empty list"}), 400
 
-    ok, message = SuperAdminService.verify_documents(vendor_id, document_ids, target_status)
+    ok, message = SuperAdminService.verify_documents(vendor_id, document_ids, target_status,
+                                                     notify=data.get('notify') is not False)
     if not ok:
         return jsonify({"success": False, "message": message}), 400
     if target_status == 'rejected':
         _followup_hook(lambda c: c.open_document_followup(vendor_id, _actor_email(), "Chase rejected documents", "Documents rejected in review."))
 
     return jsonify({"success": True, "message": message}), 200
+
+
+@super_admin_bp.route('/admin/vendors/<int:vendor_id>/documents/<int:document_id>/file', methods=['GET'])
+@require_super_admin
+def admin_document_file(vendor_id, document_id):
+    """Stream a cafe's uploaded document for the review preview, whatever the storage link."""
+    from models.document import Document
+    from services.document_files import DocumentFileError, file_response
+    document = Document.query.filter_by(id=document_id, vendor_id=vendor_id).first()
+    if not document:
+        return jsonify({"success": False, "message": "Document not found"}), 404
+    try:
+        return file_response(document, download=request.args.get("download") == "1")
+    except DocumentFileError as err:
+        return jsonify({"success": False, "message": err.message}), err.status
 
 
 @super_admin_bp.route('/admin/vendors/<int:vendor_id>/subscriptions', methods=['GET'])

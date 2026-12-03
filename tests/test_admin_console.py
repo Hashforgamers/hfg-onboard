@@ -65,7 +65,7 @@ SCHEMA = """
 DROP TABLE IF EXISTS admin_email_log, admin_email_templates, admin_email_settings, admin_followups, admin_audit_log,
     admin_sessions, admin_users, onboarding_leads, documents, vendor_statuses, contact_info, vendor_accounts, vendors CASCADE;
 CREATE TABLE vendor_accounts (id SERIAL PRIMARY KEY, email VARCHAR(255));
-CREATE TABLE vendors (id INTEGER PRIMARY KEY, cafe_name TEXT, owner_name TEXT, account_id INTEGER, created_at TIMESTAMP DEFAULT now());
+CREATE TABLE vendors (id INTEGER PRIMARY KEY, cafe_name TEXT, owner_name TEXT, account_id INTEGER, timing_id INTEGER, created_at TIMESTAMP DEFAULT now());
 CREATE TABLE vendor_statuses (id SERIAL PRIMARY KEY, vendor_id INTEGER, status TEXT, updated_at TIMESTAMP DEFAULT now());
 CREATE TABLE contact_info (id SERIAL PRIMARY KEY, parent_id INTEGER, parent_type TEXT, email TEXT, phone TEXT);
 CREATE TABLE documents (id SERIAL PRIMARY KEY, vendor_id INTEGER, document_type TEXT, document_url TEXT DEFAULT '',
@@ -181,8 +181,15 @@ def test_change_password_signs_out_other_devices(s):
 def test_summary_and_queue(s):
     admin_auth.ensure_tables(s)
     summary = admin_console.summary(session=s)
-    assert summary["cafes"] == {"total": 4, "active": 1, "onboarding": 2, "paused": 1, "rejected": 0, "new_7d": 2, "live_this_month": summary["cafes"]["live_this_month"]}
+    assert summary["cafes"] == {"total": 4, "live": 0, "hidden": 1, "active": 1, "onboarding": 2, "paused": 1, "rejected": 0, "new_7d": 2, "live_this_month": summary["cafes"]["live_this_month"]}
     assert summary["documents"] == {"cafes_to_review": 1, "documents_to_review": 1, "cafes_awaiting_reupload": 1}
+    # With opening hours (and no subscriptions table, as the app treats it) the active cafe is live.
+    s.execute(text("UPDATE vendors SET timing_id = 1"))
+    assert admin_console.summary(session=s)["cafes"]["live"] == 1
+    # An older, replaced upload of the same document type does not count again.
+    s.execute(text("INSERT INTO documents (vendor_id, document_type, status, uploaded_at) "
+                   "SELECT vendor_id, document_type, 'rejected', uploaded_at - interval '30 days' FROM documents WHERE vendor_id = 2"))
+    assert admin_console.summary(session=s)["documents"] == {"cafes_to_review": 1, "documents_to_review": 1, "cafes_awaiting_reupload": 1}
     assert summary["leads"]["open"] == 1
     queue = admin_console.verification_queue(1, 20, "needs_review", session=s)
     assert [c["vendor_id"] for c in queue["cafes"]] == [2] and queue["cafes"][0]["documents_to_review"] == 1

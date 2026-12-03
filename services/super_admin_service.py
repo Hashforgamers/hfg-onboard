@@ -11,7 +11,8 @@ from typing import Any, Optional, Dict, List
 import requests
 from flask import current_app
 from flask_mail import Message
-from sqlalchemy import String, and_, bindparam, case, cast, func, inspect, or_, text
+from services.document_files import preview_kind
+from sqlalchemy import String, and_, bindparam, case, cast, func, inspect, literal_column, or_, text
 from werkzeug.security import generate_password_hash
 
 from db.extensions import db, mail
@@ -462,6 +463,20 @@ class SuperAdminService:
         return mapped
 
     @staticmethod
+    def _hidden_reason(status, timing_id, sub, live):
+        """Why an active cafe is not shown in the Hash app, in plain words."""
+        if live or str(status or "").lower() != "active":
+            return None
+        if not timing_id:
+            return "No opening hours"
+        if not sub or str(sub.get("status") or "none") == "none":
+            return "No plan"
+        if not sub.get("is_active"):
+            days = sub.get("inactive_for_days")
+            return f"Plan ended {days} days ago" if days else "Plan not active"
+        return "Plan not active"
+
+    @staticmethod
     def list_vendors(
         page=1,
         per_page=20,
@@ -482,18 +497,20 @@ class SuperAdminService:
         """
         latest_status = SuperAdminService._latest_status_subquery()
 
-        total_docs_subq = (
-            db.session.query(func.count(Document.id))
-            .filter(Document.vendor_id == Vendor.id)
-            .correlate(Vendor)
-            .scalar_subquery()
+        from services.cafe_listing import has_subscriptions, live_sql
+
+        # Newest upload of each document type only, so cafes read "x / 4".
+        total_docs_subq = literal_column(
+            "(SELECT COUNT(DISTINCT lower(d.document_type)) FROM documents d WHERE d.vendor_id = vendors.id)"
         )
-        verified_docs_subq = (
-            db.session.query(func.count(Document.id))
-            .filter(Document.vendor_id == Vendor.id, Document.status == "verified")
-            .correlate(Vendor)
-            .scalar_subquery()
+        verified_docs_subq = literal_column(
+            "(SELECT COUNT(*) FROM (SELECT DISTINCT ON (lower(d.document_type)) d.status FROM documents d "
+            "WHERE d.vendor_id = vendors.id ORDER BY lower(d.document_type), d.uploaded_at DESC NULLS LAST, d.id DESC) latest_docs "
+            "WHERE lower(latest_docs.status) = 'verified')"
         )
+        status_sql = ("(SELECT vs.status FROM vendor_statuses vs WHERE vs.vendor_id = vendors.id "
+                      "ORDER BY vs.updated_at DESC NULLS LAST, vs.id DESC LIMIT 1)")
+        live_expr = literal_column(live_sql("vendors", status_sql, has_subscriptions(db.session)))
 
         query = (
             db.session.query(
@@ -516,6 +533,8 @@ class SuperAdminService:
                 PhysicalAddress.longitude,
                 total_docs_subq.label("total_documents"),
                 verified_docs_subq.label("verified_documents"),
+                live_expr.label("live_in_app"),
+                Vendor.timing_id,
             )
             .outerjoin(latest_status, latest_status.c.vendor_id == Vendor.id)
             .outerjoin(
@@ -535,6 +554,11 @@ class SuperAdminService:
         if status:
             query = query.filter(func.lower(func.coalesce(latest_status.c.status, "")) == status.lower())
 
+        stage_key = (stage or "").strip().lower()
+        if stage_key == "live":
+            query = query.filter(live_expr)
+        elif stage_key == "hidden":
+            query = query.filter(func.lower(func.coalesce(latest_status.c.status, "")) == "active", ~live_expr)
         stage_statuses = {
             "onboarding": ("pending_verification", "pending", "submitted", ""),
             "onboarded": ("active",),
@@ -616,6 +640,8 @@ class SuperAdminService:
                     # from subscription state so super-admin actions reflect immediately.
                     "status": raw_status,
                     "raw_status": raw_status,
+                    "live_in_app": bool(row.live_in_app),
+                    "hidden_reason": SuperAdminService._hidden_reason(raw_status, row.timing_id, sub, bool(row.live_in_app)),
                     "status_updated_at": row.status_updated_at,
                     "created_at": row.created_at,
                     "updated_at": row.updated_at,
@@ -1319,6 +1345,7 @@ class SuperAdminService:
                     "document_url": doc.document_url,
                     "status": doc.status,
                     "uploaded_at": doc.uploaded_at,
+                    "preview_kind": preview_kind(doc),
                 }
                 for doc in docs
             ],
@@ -1348,9 +1375,12 @@ class SuperAdminService:
                 return False, f"Invalid status. Allowed: {', '.join(sorted(SuperAdminService.ALLOWED_STATUSES))}"
 
             if new_status == "active":
-                total_documents = Document.query.filter_by(vendor_id=vendor_id).count()
-                verified_documents = Document.query.filter_by(vendor_id=vendor_id, status="verified").count()
-                if total_documents < 1 or verified_documents != total_documents:
+                # Only the newest upload of each document type counts; an old replaced
+                # file must not block activation.
+                latest = {}
+                for doc in Document.query.filter_by(vendor_id=vendor_id).order_by(Document.uploaded_at.desc(), Document.id.desc()).all():
+                    latest.setdefault((doc.document_type or "").lower(), doc)
+                if not latest or any((doc.status or "").lower() != "verified" for doc in latest.values()):
                     return False, "Activation requires every uploaded document to be verified."
 
             status_row = VendorStatus(vendor_id=vendor_id, status=new_status, updated_at=datetime.utcnow())
@@ -1365,7 +1395,31 @@ class SuperAdminService:
             return False, "Unable to update cafe status. Please retry."
 
     @staticmethod
-    def verify_documents(vendor_id, document_ids, target_status="verified"):
+    def bulk_update_status(vendor_ids, new_status, changed_by="super_admin"):
+        """Pause or reject many cafes at once (activation stays one cafe at a time)."""
+        if new_status not in {"suspended", "inactive"}:
+            return False, "Bulk changes can only suspend or deactivate cafes.", 0
+        if (not isinstance(vendor_ids, list) or not vendor_ids or len(vendor_ids) > 500
+                or any(type(v) is not int or v <= 0 for v in vendor_ids)):
+            return False, "vendor_ids must be a list of 1 to 500 cafe IDs", 0
+        ids = sorted(set(vendor_ids))
+        found = {row.id for row in Vendor.query.filter(Vendor.id.in_(ids)).all()}
+        if found != set(ids):
+            return False, "Some cafe IDs do not exist", 0
+        try:
+            now = datetime.utcnow()
+            for vid in ids:
+                db.session.add(VendorStatus(vendor_id=vid, status=new_status, updated_at=now))
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            current_app.logger.exception("Bulk status change failed")
+            return False, "Unable to update cafes. Please retry.", 0
+        ping_vendors(ids)
+        return True, f"{len(ids)} cafes set to {new_status} by {changed_by}", len(ids)
+
+    @staticmethod
+    def verify_documents(vendor_id, document_ids, target_status="verified", notify=True):
         if target_status not in {"verified", "unverified", "rejected"}:
             return False, "status must be one of verified/unverified/rejected"
 
@@ -1391,7 +1445,7 @@ class SuperAdminService:
             return False, "Unable to save document review. Please retry."
 
         try:
-            vendor = Vendor.query.get(vendor_id)
+            vendor = Vendor.query.get(vendor_id) if notify else None
             if vendor:
                 emails = SuperAdminService._resolve_vendor_emails(vendor)
                 recipient = emails.get("recipient")
