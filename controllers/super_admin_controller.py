@@ -278,7 +278,8 @@ def verify_vendor_documents(vendor_id):
         return jsonify({"success": False, "message": "document_ids must be a non-empty list"}), 400
 
     ok, message = SuperAdminService.verify_documents(vendor_id, document_ids, target_status,
-                                                     notify=data.get('notify') is not False)
+                                                     notify=data.get('notify') is not False,
+                                                     reviewed_by=_actor_email())
     if not ok:
         return jsonify({"success": False, "message": message}), 400
     if target_status == 'rejected':
@@ -737,6 +738,8 @@ def request_document_reupload(vendor_id, document_id):
         request_id = db.session.execute(text("INSERT INTO cafe_requests(vendor_id,document_id,kind,message) VALUES (:v,:d,'document_reupload',:m) RETURNING id"),dict(v=vendor_id,d=document_id,m=reason.strip())).scalar_one()
         doc.status = 'rejected'
         db.session.commit()
+        from services.cafe_winback import record_document_review
+        record_document_review(db.session, vendor_id, [document_id], _actor_email())
     except Exception:
         db.session.rollback()
         current_app.logger.exception('Unable to save re-upload request')

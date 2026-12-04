@@ -1291,6 +1291,17 @@ class SuperAdminService:
             return False, str(exc)
 
     @staticmethod
+    def _document_reviews(vendor_id):
+        """{document_id: {reviewed_by, reviewed_at}} once sql/20261205_cafe_winback.sql has run."""
+        try:
+            rows = db.session.execute(text(
+                "SELECT id, reviewed_by, reviewed_at FROM documents WHERE vendor_id = :v"), {"v": vendor_id}).mappings().all()
+        except Exception:
+            db.session.rollback()
+            return {}
+        return {r["id"]: {"reviewed_by": r["reviewed_by"], "reviewed_at": r["reviewed_at"]} for r in rows}
+
+    @staticmethod
     def get_vendor_detail(vendor_id):
         vendor = Vendor.query.get(vendor_id)
         if not vendor:
@@ -1308,6 +1319,7 @@ class SuperAdminService:
             .first()
         )
         docs = Document.query.filter_by(vendor_id=vendor_id).order_by(Document.uploaded_at.desc(), Document.id.desc()).all()
+        reviews = SuperAdminService._document_reviews(vendor_id)
 
         pin = VendorPin.query.filter_by(vendor_id=vendor_id).first()
         password_row = PasswordManager.query.filter_by(parent_type="vendor", parent_id=vendor_id).first()
@@ -1347,6 +1359,7 @@ class SuperAdminService:
                     "status": doc.status,
                     "uploaded_at": doc.uploaded_at,
                     "preview_kind": preview_kind(doc),
+                    **reviews.get(doc.id, {}),
                 }
                 for doc in docs
             ],
@@ -1420,7 +1433,7 @@ class SuperAdminService:
         return True, f"{len(ids)} cafes set to {new_status} by {changed_by}", len(ids)
 
     @staticmethod
-    def verify_documents(vendor_id, document_ids, target_status="verified", notify=True):
+    def verify_documents(vendor_id, document_ids, target_status="verified", notify=True, reviewed_by=None):
         if target_status not in {"verified", "unverified", "rejected"}:
             return False, "status must be one of verified/unverified/rejected"
 
@@ -1444,6 +1457,10 @@ class SuperAdminService:
             db.session.rollback()
             current_app.logger.exception("Document review failed for cafe %s", vendor_id)
             return False, "Unable to save document review. Please retry."
+        # Who approved or rejected each file, so "4/4 verified" can be traced to a person.
+        from services.cafe_winback import record_document_review
+        record_document_review(db.session, vendor_id, [doc.id for doc in docs],
+                               None if target_status == "unverified" else (reviewed_by or "super_admin"))
 
         try:
             vendor = Vendor.query.get(vendor_id) if notify else None
@@ -1882,14 +1899,25 @@ class SuperAdminService:
 
             vendor_id = int(reserve_row["vendor_id"])
             promo_code = str(reserve_row.get("promo_code") or "").strip().lower()
-            package_code = "early_onboard" if promo_code == "early_onboard_1m_free" else promo_code.removeprefix("package:")
+            # Win-back comeback offers (services/cafe_winback.py): a plan at an offer price
+            # for a fixed number of days, starting today.
+            from services import cafe_winback
+            winback_offer = cafe_winback.parse_winback_promo_code(promo_code)
+            plan_terms = {"unit_amount": 0.0}
+            if winback_offer:
+                package_code, offer_price, offer_days = winback_offer
+                start = datetime.now(timezone.utc).date()
+                plan_terms = {"unit_amount": float(offer_price), "period_start": start.isoformat(),
+                              "period_end": (start + timedelta(days=offer_days)).isoformat()}
+            else:
+                package_code = "early_onboard" if promo_code == "early_onboard_1m_free" else promo_code.removeprefix("package:")
             if not re.fullmatch(r"[a-z0-9_]{2,64}", package_code):
                 return False, "Promotion plan is invalid", {"code": "invalid_promotion_plan"}
             ok_change, payload = SuperAdminService.change_subscription(
                 vendor_id=vendor_id,
                 package_code=package_code,
                 immediate=True,
-                unit_amount=0.0,
+                **plan_terms,
             )
 
             # Retry once when dashboard service returns conflict/500 races.
@@ -1902,7 +1930,7 @@ class SuperAdminService:
                         vendor_id=vendor_id,
                         package_code=package_code,
                         immediate=True,
-                        unit_amount=0.0,
+                        **plan_terms,
                     )
 
             if not ok_change and SuperAdminService._vendor_has_active_package(vendor_id, package_code):
@@ -1932,6 +1960,8 @@ class SuperAdminService:
                 }
 
             db.session.commit()
+            if winback_offer:
+                cafe_winback.mark_offer_claimed(vendor_id, package_code)
             dashboard_url = (os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com").rstrip("/")
             return True, f"Subscription enabled successfully. {package_code.replace('_', ' ').title()} is now active.", {
                 "code": "claimed",

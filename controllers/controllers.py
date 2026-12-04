@@ -10,6 +10,7 @@ import secrets
 import math
 import string
 from services.services import VendorService
+from controllers.super_admin_controller import require_super_admin
 from services.seo_ping import ping_vendors
 from services.meta_capi import send_registration
 from werkzeug.utils import secure_filename
@@ -1439,13 +1440,18 @@ def vendor_document_file(vendor_id, document_id):
         return jsonify({"success": False, "message": err.message}), err.status
 
 
+# These two legacy routes used to need no credentials at all and approved documents and
+# activated the cafe in one call. No app uses them any more (super admin uses
+# /api/admin/vendors/<id>/documents/verify); they now need the super-admin key.
 @vendor_bp.route('/vendor/document/<int:document_id>/verify', methods=['POST'])
+@require_super_admin
 def verify_document(document_id):
     """API endpoint to mark a document as verified and update vendor status if applicable."""
     response, status_code = VendorService.verify_document(document_id)
     return jsonify(response), status_code
 
 @vendor_bp.route('/vendor/documents/verify', methods=['POST'])
+@require_super_admin
 def verify_documents():
     """
     API to verify specified documents and update vendor status if all documents are verified.
