@@ -28,7 +28,7 @@ def effective_plan_sql(vendor_col: str, with_subscriptions: bool = True) -> str:
         return "TRUE"  # the app lists every active cafe when there is no subscriptions table
     return f"""EXISTS (
         SELECT 1 FROM (
-            SELECT s.status, s.current_period_start, s.current_period_end
+            SELECT s.status::text AS status, s.current_period_start, s.current_period_end
             FROM subscriptions s WHERE s.vendor_id = {vendor_col}
             ORDER BY s.created_at DESC NULLS LAST, s.id DESC LIMIT 1
         ) latest_plan
