@@ -168,7 +168,7 @@ def recent_cafes(limit: int = 6, session=None) -> list:
     s = _session(session)
     rows = s.execute(text(f"""
         WITH ls AS ({LATEST_STATUS_SQL})
-        SELECT v.id AS vendor_id, v.cafe_name, v.owner_name, v.created_at, COALESCE(ls.status, 'pending_verification') AS status,
+        SELECT v.id AS vendor_id, v.cafe_name, NULLIF(TRIM(v.display_name), '') AS display_name, v.owner_name, v.created_at, COALESCE(ls.status, 'pending_verification') AS status,
                (SELECT COUNT(*) FROM documents d WHERE d.vendor_id = v.id) AS documents_total,
                (SELECT COUNT(*) FROM documents d WHERE d.vendor_id = v.id AND d.status = 'verified') AS documents_verified
         FROM vendors v LEFT JOIN ls ON ls.vendor_id = v.id
@@ -205,13 +205,13 @@ def verification_queue(page=1, per_page=20, filter_by="needs_review", search="",
     params = {"review": list(REVIEW_DOC_STATUSES), "lim": per_page, "off": (page - 1) * per_page, "parked": _parked_ids(s)}
     search_sql = ""
     if search:
-        search_sql = "AND (v.cafe_name ILIKE :q OR v.owner_name ILIKE :q OR CAST(v.id AS TEXT) = :raw)"
+        search_sql = "AND (v.cafe_name ILIKE :q OR v.display_name ILIKE :q OR v.owner_name ILIKE :q OR CAST(v.id AS TEXT) = :raw)"
         params.update(q=f"%{search.strip()}%", raw=search.strip())
     from services.cafe_listing import LATEST_DOCUMENTS_SQL
     base = f"""
         WITH ls AS ({LATEST_STATUS_SQL}),
         q AS (
-            SELECT v.id AS vendor_id, v.cafe_name, v.owner_name, v.created_at, COALESCE(ls.status, 'pending_verification') AS status,
+            SELECT v.id AS vendor_id, v.cafe_name, NULLIF(TRIM(v.display_name), '') AS display_name, v.owner_name, v.created_at, COALESCE(ls.status, 'pending_verification') AS status,
                    COUNT(d.id) AS documents_total,
                    COUNT(*) FILTER (WHERE lower(d.status) = 'verified') AS documents_verified,
                    COUNT(*) FILTER (WHERE COALESCE(lower(d.status), '') = ANY(:review)) AS documents_to_review,
@@ -221,7 +221,7 @@ def verification_queue(page=1, per_page=20, filter_by="needs_review", search="",
                    (v.id = ANY(CAST(:parked AS integer[]))) AS winback_parked
             FROM vendors v JOIN ({LATEST_DOCUMENTS_SQL}) d ON d.vendor_id = v.id LEFT JOIN ls ON ls.vendor_id = v.id
             WHERE TRUE {search_sql}
-            GROUP BY v.id, v.cafe_name, v.owner_name, v.created_at, ls.status
+            GROUP BY v.id, v.cafe_name, v.display_name, v.owner_name, v.created_at, ls.status
             HAVING {having}
         )
     """
@@ -312,7 +312,7 @@ def create_followup(actor_email: str, data: dict, session=None, commit=True) -> 
 def get_followup(followup_id: int, session=None) -> dict:
     s = _session(session)
     row = s.execute(text("""
-        SELECT f.*, v.cafe_name, v.owner_name, u.name AS assigned_name
+        SELECT f.*, v.cafe_name, NULLIF(TRIM(v.display_name), '') AS display_name, v.owner_name, u.name AS assigned_name
         FROM admin_followups f LEFT JOIN vendors v ON v.id = f.vendor_id LEFT JOIN admin_users u ON u.id = f.assigned_to
         WHERE f.id = :i
     """), {"i": followup_id}).mappings().first()
@@ -344,14 +344,14 @@ def list_followups(page=1, per_page=25, status="open", due="", kind="", vendor_i
         where.append("f.assigned_to = :a")
         params["a"] = int(assigned_to)
     if search:
-        where.append("(f.title ILIKE :q OR v.cafe_name ILIKE :q OR v.owner_name ILIKE :q)")
+        where.append("(f.title ILIKE :q OR v.cafe_name ILIKE :q OR v.display_name ILIKE :q OR v.owner_name ILIKE :q)")
         params["q"] = f"%{search.strip()}%"
     clause = ("WHERE " + " AND ".join(where)) if where else ""
     joins = "FROM admin_followups f LEFT JOIN vendors v ON v.id = f.vendor_id LEFT JOIN admin_users u ON u.id = f.assigned_to"
     total = int(s.execute(text(f"SELECT COUNT(*) {joins} {clause}"), params).scalar() or 0)
     order = "f.due_at ASC, f.id" if status == "open" else "COALESCE(f.completed_at, f.updated_at) DESC, f.id DESC"
     rows = s.execute(text(f"""
-        SELECT f.*, v.cafe_name, v.owner_name, u.name AS assigned_name {joins} {clause}
+        SELECT f.*, v.cafe_name, NULLIF(TRIM(v.display_name), '') AS display_name, v.owner_name, u.name AS assigned_name {joins} {clause}
         ORDER BY {order} LIMIT :lim OFFSET :off
     """), params).mappings().all()
     return {"followups": [_row(r) for r in rows], "pagination": _pagination(page, per_page, total)}
@@ -683,7 +683,7 @@ def email_log(page=1, per_page=25, vendor_id=None, session=None) -> dict:
         where, params["v"] = "WHERE l.vendor_id = :v", int(vendor_id)
     total = int(s.execute(text(f"SELECT COUNT(*) FROM admin_email_log l {where}"), params).scalar() or 0)
     rows = s.execute(text(f"""
-        SELECT l.*, v.cafe_name FROM admin_email_log l LEFT JOIN vendors v ON v.id = l.vendor_id {where}
+        SELECT l.*, v.cafe_name, NULLIF(TRIM(v.display_name), '') AS display_name FROM admin_email_log l LEFT JOIN vendors v ON v.id = l.vendor_id {where}
         ORDER BY l.created_at DESC, l.id DESC LIMIT :lim OFFSET :off
     """), params).mappings().all()
     return {"emails": [_row(r) for r in rows], "pagination": _pagination(page, per_page, total)}

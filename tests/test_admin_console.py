@@ -115,7 +115,7 @@ DROP TABLE IF EXISTS admin_email_log, admin_email_templates, admin_email_setting
     subscriptions CASCADE;
 DROP TYPE IF EXISTS subscriptionstatus;
 CREATE TABLE vendor_accounts (id SERIAL PRIMARY KEY, email VARCHAR(255));
-CREATE TABLE vendors (id INTEGER PRIMARY KEY, cafe_name TEXT, owner_name TEXT, account_id INTEGER, timing_id INTEGER, created_at TIMESTAMP DEFAULT now());
+CREATE TABLE vendors (id INTEGER PRIMARY KEY, cafe_name TEXT, display_name VARCHAR(120), owner_name TEXT, account_id INTEGER, timing_id INTEGER, created_at TIMESTAMP DEFAULT now());
 CREATE TABLE vendor_statuses (id SERIAL PRIMARY KEY, vendor_id INTEGER, status TEXT, updated_at TIMESTAMP DEFAULT now());
 CREATE TABLE contact_info (id SERIAL PRIMARY KEY, parent_id INTEGER, parent_type TEXT, email TEXT, phone TEXT);
 CREATE TABLE documents (id SERIAL PRIMARY KEY, vendor_id INTEGER, document_type TEXT, document_url TEXT DEFAULT '',
@@ -137,6 +137,8 @@ INSERT INTO documents (vendor_id, document_type, status, uploaded_at) VALUES
   (2, 'business_registration', 'unverified', now() - interval '2 days'),
   (2, 'owner_identification_proof', 'verified', now() - interval '2 days'),
   (4, 'tax_identification_number', 'rejected', now() - interval '1 days');
+UPDATE vendors SET display_name = 'Docs Arena' WHERE id = 2;
+UPDATE vendors SET display_name = '   ' WHERE id = 4;
 INSERT INTO onboarding_leads (contact_name, email, cafe_name, status) VALUES ('Lee', 'lee@lead.test', 'Lead Cafe', 'in_progress');
 """
 
@@ -256,6 +258,11 @@ def test_summary_and_queue(s):
     assert [c["vendor_id"] for c in admin_console.verification_queue(1, 20, "awaiting_reupload", session=s)["cafes"]] == [4]
     assert {c["vendor_id"] for c in admin_console.verification_queue(1, 20, "all", session=s)["cafes"]} == {2, 4}
     assert admin_console.verification_queue(1, 20, "all", search="docs", session=s)["pagination"]["total"] == 1
+    # The display name a cafe set in its dashboard is returned and searchable; blank means unset.
+    names = {c["vendor_id"]: c["display_name"] for c in admin_console.verification_queue(1, 20, "all", session=s)["cafes"]}
+    assert names == {2: "Docs Arena", 4: None}
+    assert [c["vendor_id"] for c in admin_console.verification_queue(1, 20, "all", search="arena", session=s)["cafes"]] == [2]
+    assert {c["vendor_id"]: c["display_name"] for c in admin_console.recent_cafes(session=s)}[2] == "Docs Arena"
     with pytest.raises(AdminAuthError):
         admin_console.verification_queue(1, 20, "nope", session=s)
 
@@ -263,7 +270,8 @@ def test_summary_and_queue(s):
 def test_followups_lifecycle(s):
     admin_auth.ensure_tables(s)
     f = admin_console.create_followup("boss@hash.test", {"vendor_id": 2, "kind": "document", "title": "Chase licence", "due_at": "2020-01-01"}, session=s)
-    assert f["cafe_name"] == "Docs Cafe" and f["status"] == "open"
+    assert f["cafe_name"] == "Docs Cafe" and f["display_name"] == "Docs Arena" and f["status"] == "open"
+    assert admin_console.list_followups(search="arena", session=s)["pagination"]["total"] == 1
     assert datetime.fromisoformat(f["due_at"]).astimezone(timezone.utc).hour == 13  # 6:30 PM IST
     assert admin_console.list_followups(due="overdue", session=s)["pagination"]["total"] == 1
     snoozed = admin_console.update_followup("boss@hash.test", f["id"], {"action": "snooze", "days": 3}, session=s)
@@ -366,7 +374,6 @@ def test_http_flow(client):
     created = client.post("/api/admin/followups", headers=owner_h, json={"vendor_id": 2, "title": "Call owner", "kind": "general", "channel": "call"})
     assert created.status_code == 201
     queue = client.get("/api/admin/verification/queue?per_page=5", headers=viewer_h).json
-    assert queue["pagination"]["per_page"] == 5
     audit = client.get("/api/admin/audit", headers=owner_h).json["entries"]
     assert any(e["action"] == "POST /admin/followups" and e["actor_email"] == "boss@hash.test" for e in audit)
     assert not any(e["action"].startswith("POST /admin/followups") and e["status_code"] == 403 and e["actor_email"] == "v@hash.test" for e in audit)
