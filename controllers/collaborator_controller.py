@@ -10,6 +10,11 @@ import requests
 
 collaborator_bp = Blueprint('collaborator', __name__)
 
+# Partner and product records are managed only from the super admin console, which sends
+# SUPER_ADMIN_API_KEY and the member's session: reads are open to every console role, and
+# changes need cafes.write (Owner, Admin, Operations), per admin_auth.permission_for.
+from controllers.super_admin_controller import require_super_admin  # noqa: E402
+
 DASHBOARD_SERVICE_URL = os.getenv("DASHBOARD_SERVICE_URL", "https://hfg-dashboard.onrender.com")
 
 def _notify_store_updated() -> None:
@@ -23,6 +28,7 @@ def _notify_store_updated() -> None:
         current_app.logger.warning("store_updated notify failed: %s", e)
 
 @collaborator_bp.route('/collaborators', methods=['POST'])
+@require_super_admin
 def create_collaborator():
     data = request.get_json()
     try:
@@ -49,6 +55,7 @@ def create_collaborator():
         return jsonify({'error': str(e)}), 400
 
 @collaborator_bp.route('/collaborators', methods=['GET'])
+@require_super_admin
 def list_collaborators():
     collaborators = Collaborator.query.all()
     res = []
@@ -66,6 +73,7 @@ def list_collaborators():
     return jsonify(res), 200
 
 @collaborator_bp.route('/collaborators/<uuid:collaborator_id>', methods=['PUT'])
+@require_super_admin
 def update_collaborator(collaborator_id):
     c = Collaborator.query.get(collaborator_id)
     if not c:
@@ -78,6 +86,7 @@ def update_collaborator(collaborator_id):
     return jsonify({'message': 'Updated'}), 200
 
 @collaborator_bp.route('/collaborators/<uuid:collaborator_id>', methods=['DELETE'])
+@require_super_admin
 def delete_collaborator(collaborator_id):
     c = Collaborator.query.get(collaborator_id)
     if not c:
@@ -89,6 +98,7 @@ def delete_collaborator(collaborator_id):
 
 
 @collaborator_bp.route('/collaborators/<uuid:collaborator_id>/products', methods=['POST'])
+@require_super_admin
 def add_product(collaborator_id):
     c = Collaborator.query.get(collaborator_id)
     if not c:
@@ -126,6 +136,7 @@ def add_product(collaborator_id):
     return jsonify({'product_id': str(p.product_id)}), 201
 
 @collaborator_bp.route('/collaborators/<uuid:collaborator_id>/products', methods=['GET'])
+@require_super_admin
 def list_products(collaborator_id):
     products = Product.query.filter_by(collaborator_id=collaborator_id).all()
     res = []
@@ -145,6 +156,7 @@ def list_products(collaborator_id):
     return jsonify(res), 200
 
 @collaborator_bp.route('/products/<uuid:product_id>', methods=['PUT'])
+@require_super_admin
 def update_product(product_id):
     p = Product.query.get(product_id)
     if not p:
@@ -158,6 +170,7 @@ def update_product(product_id):
     return jsonify({'message': 'Updated'}), 200
 
 @collaborator_bp.route('/products/<uuid:product_id>', methods=['DELETE'])
+@require_super_admin
 def delete_product(product_id):
     p = Product.query.get(product_id)
     if not p:
