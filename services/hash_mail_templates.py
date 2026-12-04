@@ -505,4 +505,90 @@ DEFAULT_TEMPLATES = {
             BTN("Open Live Sessions", "{{dashboard_url}}"),
         ],
     },
+
+    # ------------------------------------------------------------------ onboarding leads
+    # Sent one at a time by the Hash team from super admin > Onboarding leads.
+    # "console_inputs" are extra fields the lead drawer asks for before sending.
+    "lead.finish_setup": {
+        "name": "Finish your cafe setup",
+        "category": "transactional", "audience": "Onboarding leads", "service": "hfg-onboard",
+        "description": "Nudge for a cafe owner who started the self-onboarding form but did not submit it.",
+        "subject": "{{owner_name}}, finish setting up {{cafe_name}} on Hash",
+        "preheader": "You are a few minutes away from taking bookings from gamers near you.",
+        "console_inputs": ["message"],
+        "variables": [
+            V("owner_name", "Owner first name", "Rohit"), V("cafe_name", "Cafe name", "Level Up Lounge"),
+            V("step_name", "Last form step reached", "Inventory & hours"), V("resume_url", "Onboarding form link", "https://onboard.hashforgamers.com"),
+            V("message", "Personal note (optional)", ""), V("sender_name", "Hash team member", "Bhanu"),
+        ],
+        "blocks": [
+            H("You are almost there"),
+            T("Hi {{owner_name}},\n\nThanks for starting to set up **{{cafe_name}}** on Hash For Gamers. It takes about five more minutes to finish, and then gamers near you can find and book your cafe."),
+            {**T("{{message}}"), "show_if": "message"},
+            BTN("Continue onboarding", "{{resume_url}}"),
+            T("Stuck on a step or have a question? Just reply to this email and I will help you finish."),
+            T("{{sender_name}}\nHash For Gamers", muted=True),
+        ],
+    },
+    "lead.missed_call": {
+        "name": "Sorry we missed you",
+        "category": "transactional", "audience": "Onboarding leads", "service": "hfg-onboard",
+        "description": "After a call to a lead that was not answered.",
+        "subject": "Tried calling you about {{cafe_name}}",
+        "preheader": "Reply with a good time and we will call back.",
+        "console_inputs": ["message"],
+        "variables": [
+            V("owner_name", "Owner first name", "Rohit"), V("cafe_name", "Cafe name", "Level Up Lounge"),
+            V("resume_url", "Onboarding form link", "https://onboard.hashforgamers.com"),
+            V("message", "Personal note (optional)", ""), V("sender_name", "Hash team member", "Bhanu"),
+        ],
+        "blocks": [
+            H("Sorry we missed you"),
+            T("Hi {{owner_name}},\n\nI tried calling you about getting **{{cafe_name}}** live on Hash For Gamers. Reply with a time that suits you and I will call back."),
+            {**T("{{message}}"), "show_if": "message"},
+            T("If you would rather finish on your own, you can pick up where you left off:"),
+            BTN("Continue onboarding", "{{resume_url}}"),
+            T("{{sender_name}}\nHash For Gamers", muted=True),
+        ],
+    },
+    "lead.demo_invite": {
+        "name": "Demo invite",
+        "category": "transactional", "audience": "Onboarding leads", "service": "hfg-onboard",
+        "description": "Invite or confirm a short product demo with a cafe owner.",
+        "subject": "Your Hash For Gamers demo for {{cafe_name}}",
+        "preheader": "A 15 minute walkthrough of bookings, PC timers and payouts.",
+        "console_inputs": ["demo_time", "message"],
+        "variables": [
+            V("owner_name", "Owner first name", "Rohit"), V("cafe_name", "Cafe name", "Level Up Lounge"),
+            V("demo_time", "Demo date and time (optional)", "Sat 6 Dec, 4:00 PM"), V("demo_url", "Demo link", "https://onboard.hashforgamers.com"),
+            V("message", "Personal note (optional)", ""), V("sender_name", "Hash team member", "Bhanu"),
+        ],
+        "blocks": [
+            H("Let us show you around"),
+            T("Hi {{owner_name}},\n\nIn 15 minutes I will walk you through how **{{cafe_name}}** would run on Hash: online bookings, PC session timers, pay at cafe and daily payouts."),
+            {**DETAILS([("When", "{{demo_time}}")]), "show_if": "demo_time"},
+            {**T("Reply with a time that works for you and I will send a calendar invite."), "show_if": "!demo_time"},
+            {**T("{{message}}"), "show_if": "message"},
+            BTN("Open demo link", "{{demo_url}}"),
+            T("{{sender_name}}\nHash For Gamers", muted=True),
+        ],
+    },
+    "lead.personal_note": {
+        "name": "Personal note to a lead",
+        "category": "transactional", "audience": "Onboarding leads", "service": "hfg-onboard",
+        "description": "A free-form email to a cafe owner, written in the lead drawer.",
+        "subject": "{{subject}}",
+        "preheader": "A note from the Hash For Gamers team about {{cafe_name}}.",
+        "console_inputs": ["subject", "message"],
+        "variables": [
+            V("owner_name", "Owner first name", "Rohit"), V("cafe_name", "Cafe name", "Level Up Lounge"),
+            V("subject", "Subject", "Quick question about your cafe"), V("message", "Message", "Do you have 10 minutes today?"),
+            V("resume_url", "Onboarding form link", "https://onboard.hashforgamers.com"), V("sender_name", "Hash team member", "Bhanu"),
+        ],
+        "blocks": [
+            T("Hi {{owner_name}},"),
+            T("{{message}}"),
+            T("{{sender_name}}\nHash For Gamers", muted=True),
+        ],
+    },
 }

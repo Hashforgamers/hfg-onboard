@@ -1,21 +1,19 @@
 """Leads from the cafe self-onboarding form, including partly filled forms.
 
-The public form autosaves through ``upsert_lead``; the super-admin console lists
-and updates leads. Sensitive values are never stored: ``clean_fields`` drops
+The public form autosaves through ``upsert_lead``; the super-admin console works
+leads through the conversion pipeline in services/lead_pipeline.py. Sensitive values are never stored: ``clean_fields`` drops
 OTPs, tokens, passwords, ID/registration/tax numbers and bank details at any
 depth, so only presence flags sent by the form remain.
 """
 import json
 import re
 import uuid
-from datetime import date
 
 from sqlalchemy import text
 
 from db.extensions import db
 
 PUBLIC_STATUSES = ('in_progress', 'submitted')
-STATUSES = ('in_progress', 'submitted', 'converted', 'contacted', 'not_interested')
 MAX_BODY_BYTES = 32 * 1024
 MAX_FIELDS_BYTES = 16 * 1024
 MAX_STEP_INDEX = 20
@@ -230,147 +228,12 @@ def link_submitted_lead(lead_session_id, vendor_id, engine=None):
                 updated_at = now()
             WHERE lead_session_id = CAST(:lead AS uuid)
         """), {'vendor_id': int(vendor_id), 'lead': lead_session_id})
+        if result.rowcount > 0:
+            from services import lead_pipeline
+            if lead_pipeline.pipeline_ready(conn):
+                # A cafe was created from this lead: it is converted in the sales pipeline.
+                lead_pipeline.convert_linked_lead(conn, lead_session_id, vendor_id)
     return result.rowcount > 0
 
 
-_LIST_COLUMNS = """id, lead_session_id::text AS lead_session_id, contact_name, email, phone, cafe_name, city,
-    last_step_index, last_step_name, max_step_reached, total_steps, status,
-    utm_source, utm_medium, utm_campaign, referrer, vendor_id, contacted_at, submitted_at,
-    created_at, updated_at"""
-
-
-def _iso(value):
-    return value.isoformat() if hasattr(value, 'isoformat') else value
-
-
-def _row(mapping):
-    return {key: _iso(value) for key, value in dict(mapping).items()}
-
-
-def parse_list_filters(args):
-    """Validate list query params. Returns (filters, error)."""
-    filters = {}
-    status = (args.get('status') or '').strip().lower()
-    if status:
-        if status not in STATUSES:
-            return None, 'Invalid status'
-        filters['status'] = status
-    step = (args.get('step') or '').strip()
-    if step:
-        try:
-            filters['step'] = _step(step)
-        except ValueError:
-            return None, 'step must be an integer'
-    for key in ('date_from', 'date_to'):
-        raw = (args.get(key) or '').strip()
-        if raw:
-            try:
-                filters[key] = date.fromisoformat(raw)
-            except ValueError:
-                return None, f'{key} must be YYYY-MM-DD'
-    search = (args.get('search') or '').strip()[:100]
-    if search:
-        filters['search'] = search
-    try:
-        filters['page'] = max(1, int(args.get('page', 1)))
-        filters['per_page'] = min(100, max(1, int(args.get('per_page', 50))))
-    except ValueError:
-        return None, 'Invalid page/per_page'
-    return filters, None
-
-
-def _where(filters, include_status_step=True):
-    clauses, params = [], {}
-    if include_status_step and 'status' in filters:
-        clauses.append('status = :status')
-        params['status'] = filters['status']
-    if include_status_step and 'step' in filters:
-        clauses.append('max_step_reached = :step')
-        params['step'] = filters['step']
-    if 'date_from' in filters:
-        clauses.append("created_at >= CAST(:date_from AS date)")
-        params['date_from'] = filters['date_from'].isoformat()
-    if 'date_to' in filters:
-        clauses.append("created_at < CAST(:date_to AS date) + 1")
-        params['date_to'] = filters['date_to'].isoformat()
-    if 'search' in filters:
-        escaped = re.sub(r'([\\%_])', r'\\\1', filters['search'])
-        clauses.append("""(contact_name ILIKE :search OR email ILIKE :search OR phone ILIKE :search
-            OR cafe_name ILIKE :search OR city ILIKE :search)""")
-        params['search'] = f'%{escaped}%'
-    return (' WHERE ' + ' AND '.join(clauses)) if clauses else '', params
-
-
-def list_leads(filters, session=None):
-    session = session or db.session
-    where, params = _where(filters)
-    params.update(limit=filters['per_page'], offset=(filters['page'] - 1) * filters['per_page'])
-    rows = session.execute(text(
-        f'SELECT {_LIST_COLUMNS} FROM onboarding_leads{where} '
-        'ORDER BY updated_at DESC, id DESC LIMIT :limit OFFSET :offset'
-    ), params).mappings().all()
-    total = session.execute(text(f'SELECT count(*) FROM onboarding_leads{where}'), params).scalar_one()
-
-    # Funnel summary honours date/search filters but not status/step, so it shows the whole funnel.
-    summary_where, summary_params = _where(filters, include_status_step=False)
-    by_step = session.execute(text(
-        f'SELECT max_step_reached AS step, count(*) AS count FROM onboarding_leads{summary_where} '
-        'GROUP BY max_step_reached ORDER BY max_step_reached'
-    ), summary_params).mappings().all()
-    by_status = session.execute(text(
-        f'SELECT status, count(*) AS count FROM onboarding_leads{summary_where} GROUP BY status'
-    ), summary_params).mappings().all()
-    return {
-        'leads': [_row(row) for row in rows],
-        'total': int(total),
-        'page': filters['page'],
-        'per_page': filters['per_page'],
-        'summary': {
-            'by_max_step': [{'step': int(r['step']), 'count': int(r['count'])} for r in by_step],
-            'by_status': {r['status']: int(r['count']) for r in by_status},
-            'total': sum(int(r['count']) for r in by_status),
-        },
-    }
-
-
-def get_lead(lead_id, session=None):
-    session = session or db.session
-    row = session.execute(text(
-        f'SELECT {_LIST_COLUMNS}, fields, notes, user_agent FROM onboarding_leads WHERE id = :id'
-    ), {'id': lead_id}).mappings().first()
-    return _row(row) if row else None
-
-
-def update_lead(lead_id, data, session=None):
-    """Admin update of status and/or notes. Returns (lead, error)."""
-    session = session or db.session
-    if not isinstance(data, dict):
-        return None, 'Body must be a JSON object'
-    sets, params = [], {'id': lead_id}
-    if 'status' in data:
-        status = str(data.get('status') or '').strip().lower()
-        if status not in STATUSES:
-            return None, 'Invalid status'
-        # Explicit casts: psycopg 3 binds a repeated name as one typed parameter.
-        sets.append('status = CAST(:status AS varchar)')
-        sets.append("contacted_at = CASE WHEN CAST(:status AS varchar) = 'contacted' THEN now() ELSE contacted_at END")
-        sets.append("submitted_at = CASE WHEN CAST(:status AS varchar) IN ('submitted', 'converted') "
-                    "THEN COALESCE(submitted_at, now()) ELSE submitted_at END")
-        params['status'] = status
-    if 'notes' in data:
-        notes = str(data.get('notes') or '')
-        if len(notes) > 5000:
-            return None, 'Notes can be up to 5000 characters'
-        sets.append('notes = :notes')
-        params['notes'] = notes
-    if not sets:
-        return None, 'Nothing to update'
-    # updated_at tracks the owner's form activity, so admin edits leave it alone.
-    updated = session.execute(text(
-        f"UPDATE onboarding_leads SET {', '.join(sets)} WHERE id = :id RETURNING id"
-    ), params).scalar()
-    if not updated:
-        session.rollback()
-        return None, 'not_found'
-    session.commit()
-    return get_lead(lead_id, session), None
+# Admin list/detail/update of leads lives in services/lead_pipeline.py.
