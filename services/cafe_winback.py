@@ -192,6 +192,29 @@ def _base_sql(session):
   ) b"""
 
 
+# Win-back cafes stay out of the document review queue until the owner is talking to us again:
+# reviewing papers for a cafe nobody has reached yet is wasted work.
+REVIEW_STAGES = ('interested', 'reverifying', 'offer_sent', 'reactivated')
+PARKED_STAGES = ('identified', 'contacted', 'not_interested')
+# An untracked cafe only counts as lost once it has been around this long, so a freshly
+# activated cafe that is still setting up keeps its normal review flow.
+PARK_AFTER_DAYS = 30
+
+
+def parked_vendor_ids(session=None):
+    """Cafe ids whose documents should wait: lost cafes still at Identified, Contacted or
+    Not interested in win-back. Empty until the win-back migration has run."""
+    session = session or db.session
+    if not winback_ready(session):
+        return []
+    rows = session.execute(text(f"""
+        SELECT b.vendor_id FROM {_base_sql(session)}
+        WHERE NOT b.live_in_app AND b.stage = ANY(CAST(:parked AS text[]))
+          AND (b.tracked OR b.registered_at < now() - make_interval(days => CAST(:days AS integer)))
+    """), {'parked': list(PARKED_STAGES), 'days': PARK_AFTER_DAYS}).scalars().all()
+    return [int(v) for v in rows]
+
+
 def winback_score(row, now=None):
     """0-100: how worth winning back a cafe is, from what it paid, how recently it left,
     contact details, setup and how far the team has got."""

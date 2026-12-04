@@ -301,3 +301,18 @@ def test_pg_document_review_audit(pg):
     assert winback.record_document_review(pg, vid, ids[:1], None)
     rows = dict(pg.execute(text('SELECT id, reviewed_at FROM documents WHERE vendor_id = :v'), {'v': vid}).all())
     assert rows[ids[0]] is None and rows[ids[1]] is not None
+
+
+def test_pg_parked_cafes_wait_for_interest(pg):
+    old_lost = cafe(pg, 'OldLost', status='suspended', docs=4)
+    fresh = cafe(pg, 'Fresh', timing=None, docs=4)              # activated last week, still setting up
+    interested = cafe(pg, 'Keen', status='suspended', docs=4)
+    contacted = cafe(pg, 'Called', status='suspended', docs=4)
+    live = cafe(pg, 'LiveOne', plan=('active', 999, 10), docs=4)
+    pg.execute(text("UPDATE vendors SET created_at = created_at - interval '200 days' WHERE id <> :f"), {'f': fresh})
+    pg.execute(text("INSERT INTO cafe_winbacks (vendor_id, stage) VALUES (:a, 'interested'), (:b, 'contacted')"),
+               {'a': interested, 'b': contacted})
+    pg.commit()
+    parked = set(winback.parked_vendor_ids(pg))
+    assert parked == {old_lost, contacted}
+    assert fresh not in parked and interested not in parked and live not in parked
