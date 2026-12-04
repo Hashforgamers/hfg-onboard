@@ -124,3 +124,22 @@ CREATE INDEX IF NOT EXISTS admin_email_log_vendor_idx ON admin_email_log (vendor
 -- Faster console lists: latest status per cafe and documents by cafe.
 CREATE INDEX IF NOT EXISTS vendor_status_vendor_updated_idx ON vendor_statuses (vendor_id, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS documents_vendor_status_idx ON documents (vendor_id, status);
+
+-- Document requests made in Verification (a rejected file to re-upload, or a document the
+-- cafe never uploaded). They wait here until the reviewer presses "Send to cafe", which
+-- emails the owner one message listing every document with its reason.
+CREATE TABLE IF NOT EXISTS admin_document_requests (
+    id BIGSERIAL PRIMARY KEY,
+    vendor_id INTEGER NOT NULL,
+    kind VARCHAR(10) NOT NULL CHECK (kind IN ('reupload', 'missing')),
+    document_type VARCHAR(60) NOT NULL,
+    document_id INTEGER,
+    cafe_request_id BIGINT,
+    reason TEXT NOT NULL,
+    requested_by VARCHAR(254),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    sent_at TIMESTAMPTZ,
+    cancelled_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS admin_document_requests_pending_idx ON admin_document_requests (vendor_id)
+    WHERE sent_at IS NULL AND cancelled_at IS NULL;

@@ -724,42 +724,112 @@ def deboard_vendor_admin(vendor_id):
 @super_admin_bp.route('/admin/vendors/<int:vendor_id>/documents/<int:document_id>/request-reupload', methods=['POST'])
 @require_super_admin
 def request_document_reupload(vendor_id, document_id):
-    from models.document import Document
-    from db.extensions import db
-    from sqlalchemy import text
+    """Reject a document and add it to the cafe's request list.
+
+    With {"queue": true} (Verification) nothing is emailed yet: the reviewer sends every
+    request together with POST .../documents/requests/send. Without it (older consoles)
+    the list is sent straight away, still as one email.
+    """
+    from services import document_requests
+    from services.admin_auth import AdminAuthError
     data = request.get_json(silent=True)
-    reason = data.get('reason') if isinstance(data, dict) else None
-    if not isinstance(reason, str) or not 5 <= len(reason.strip()) <= 2000:
-        return jsonify(success=False, message='Enter a reason between 5 and 2000 characters'), 400
-    doc = Document.query.filter_by(id=document_id, vendor_id=vendor_id).first()
-    if not doc:
-        return jsonify(success=False, message='Document not found'), 404
+    data = data if isinstance(data, dict) else {}
+    actor = _actor_email()
     try:
-        request_id = db.session.execute(text("INSERT INTO cafe_requests(vendor_id,document_id,kind,message) VALUES (:v,:d,'document_reupload',:m) RETURNING id"),dict(v=vendor_id,d=document_id,m=reason.strip())).scalar_one()
-        doc.status = 'rejected'
-        db.session.commit()
-        from services.cafe_winback import record_document_review
-        record_document_review(db.session, vendor_id, [document_id], _actor_email())
+        result = document_requests.queue_reupload(vendor_id, document_id, data.get('reason'), actor)
+    except AdminAuthError as err:
+        db.session.rollback()
+        return jsonify(success=False, message=str(err)), err.status
     except Exception:
         db.session.rollback()
         current_app.logger.exception('Unable to save re-upload request')
         return jsonify(success=False, message='Unable to save request. Please retry.'), 503
+    if data.get('queue') is True:
+        return jsonify(success=True, email_sent=False, message='Added to the list for this cafe.', **result), 201
+    return _send_document_requests(vendor_id, result, status=201)
+
+
+@super_admin_bp.route('/admin/vendors/<int:vendor_id>/documents/request-missing', methods=['POST'])
+@require_super_admin
+def request_missing_document(vendor_id):
+    """Add a document the cafe never uploaded to its request list (sent with the others)."""
+    from services import document_requests
+    from services.admin_auth import AdminAuthError
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
+    try:
+        result = document_requests.queue_missing(vendor_id, data.get('document_type'), data.get('reason'), _actor_email())
+    except AdminAuthError as err:
+        db.session.rollback()
+        return jsonify(success=False, message=str(err)), err.status
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('Unable to save missing document request')
+        return jsonify(success=False, message='Unable to save request. Please retry.'), 503
+    return jsonify(success=True, message='Added to the list for this cafe.', **result), 201
+
+
+@super_admin_bp.route('/admin/vendors/<int:vendor_id>/documents/requests', methods=['GET'])
+@require_super_admin
+def list_document_requests(vendor_id):
+    from services import document_requests
+    try:
+        return jsonify(success=True, **document_requests.pending(vendor_id)), 200
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('Unable to load document requests')
+        return jsonify(success=False, message='Unable to load the document requests. Please retry.'), 503
+
+
+@super_admin_bp.route('/admin/vendors/<int:vendor_id>/documents/requests/<int:request_id>', methods=['DELETE'])
+@require_super_admin
+def remove_document_request(vendor_id, request_id):
+    from services import document_requests
+    from services.admin_auth import AdminAuthError
+    try:
+        return jsonify(success=True, **document_requests.remove(vendor_id, request_id, _actor_email())), 200
+    except AdminAuthError as err:
+        db.session.rollback()
+        return jsonify(success=False, message=str(err)), err.status
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('Unable to remove document request')
+        return jsonify(success=False, message='Unable to remove the request. Please retry.'), 503
+
+
+@super_admin_bp.route('/admin/vendors/<int:vendor_id>/documents/requests/send', methods=['POST'])
+@require_super_admin
+def send_document_requests(vendor_id):
+    """Email the owner one message with every open request (rejected and missing documents)."""
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
+    return _send_document_requests(vendor_id, {}, note=data.get('note'))
+
+
+def _send_document_requests(vendor_id, saved, note=None, status=200):
+    from services import document_requests
+    from services.admin_auth import AdminAuthError
+    try:
+        result = document_requests.send(vendor_id, current_admin() or {'email': _actor_email()}, note=note)
+    except AdminAuthError as err:
+        db.session.rollback()
+        current_app.logger.warning("Document request email failed vendor=%s: %s", vendor_id, err)
+        if saved:  # the request itself is saved and shows in the cafe dashboard
+            return jsonify(success=True, email_sent=False, **saved,
+                           message='Request saved; email delivery failed. The request is visible in the dashboard.'), status
+        return jsonify(success=False, message=str(err)), err.status
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('Unable to send document requests')
+        if saved:
+            return jsonify(success=True, email_sent=False, **saved,
+                           message='Request saved; email delivery failed. The request is visible in the dashboard.'), status
+        return jsonify(success=False, message='Unable to send the email. Please retry.'), 503
     actor = _actor_email()
     followup_id = _followup_hook(lambda c: c.open_document_followup(
-        vendor_id, actor, f"Re-upload: {(doc.document_type or 'document').replace('_', ' ')}", reason.strip()))
-    sent = False
-    try:
-        from services import admin_console
-        admin_console.send_template(
-            "document_reupload", vendor_id=vendor_id, followup_id=followup_id, sent_by=actor,
-            extra={"document": (doc.document_type or "document").replace("_", " "), "reason": reason.strip()},
-        )
-        sent = True
-    except Exception as exc:
-        db.session.rollback()
-        current_app.logger.warning("Re-upload email failed vendor=%s: %s", vendor_id, exc)
-    return jsonify(success=True, request_id=request_id, email_sent=sent, followup_id=followup_id,
-                   message='Re-upload requested.' if sent else 'Request saved; email delivery failed. The request is visible in the dashboard.'), 201
+        vendor_id, actor, "Chase requested documents", "Asked by email for: " + ", ".join(result["sent_labels"])))
+    return jsonify(success=True, email_sent=True, followup_id=followup_id, request_id=saved.get('request_id'),
+                   message=f"Emailed {result['sent_to']} about {result['sent_count']} document(s).", **result), status
 
 
 @super_admin_bp.route('/admin/support-issues', methods=['GET'])

@@ -184,6 +184,33 @@ DEFAULT_TEMPLATES = {
             SIGN(),
         ],
     },
+    "vendor.documents_requested": {
+        "name": "Documents to upload (rejected or missing)",
+        "category": "transactional", "audience": "Cafe owners", "service": "hfg-onboard",
+        "description": "One email listing every document the cafe must upload again or has not uploaded, with the reason for each. Sent by Send to cafe in Verification.",
+        "subject": "{{cafe_name}}: {{document_count}} {{documents_word}} to upload on Hash",
+        "preheader": "Upload them from your dashboard and we will review them within one working day.",
+        "variables": [
+            V("owner_name", "Owner first name", "Rohit"), V("cafe_name", "Cafe name", "Level Up Lounge"),
+            V("document_count", "Number of documents", "2"), V("documents_word", "document / documents", "documents"),
+            V("note", "Note from the reviewer (optional)", ""),
+            V("dashboard_url", "Dashboard link", "https://dashboard.hashforgamers.com"), V("sender_name", "Hash team member", "Bhanu"),
+        ],
+        "sample_lists": {"documents": [
+            {"document": "Tax ID (GST / PAN)", "action": "Upload again", "reason": "The GST certificate is for another business."},
+            {"document": "Bank account details", "action": "Not uploaded yet", "reason": "Upload a cancelled cheque or bank statement with the account holder name."},
+        ]},
+        "blocks": [
+            H("A few documents to upload"),
+            T("Hi {{owner_name}},\n\nWe reviewed the documents for **{{cafe_name}}**. Please upload these so we can finish verifying your cafe:"),
+            {"type": "table", "source": "documents", "columns": [
+                {"key": "document", "label": "Document"}, {"key": "action", "label": "Status"}, {"key": "reason", "label": "What we need"}]},
+            {**CALLOUT("{{note}}", "info", "Note from the Hash team"), "show_if": "note"},
+            T("Upload them from **Dashboard > Settings > Documents**. We review new files within one working day."),
+            BTN("Open dashboard", "{{dashboard_url}}"),
+            T("{{sender_name}}\nHash For Gamers", muted=True),
+        ],
+    },
     "vendor.deactivation_notice": {
         "name": "Cafe inactive notice",
         "category": "transactional", "audience": "Cafe owners", "service": "hfg-onboard",
