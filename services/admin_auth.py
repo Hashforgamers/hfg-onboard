@@ -82,12 +82,15 @@ def token_hash(token: str) -> str:
 # --- permissions ------------------------------------------------------------------------
 
 _SETTINGS_PREFIXES = (
-    "/admin/payouts/settings", "/admin/invoices/profile", "/admin/whatsapp/config",
+    "/admin/payouts/settings", "/admin/whatsapp/config",
     "/admin/email/settings", "/admin/email/templates", "/admin/notification-context",
-    "/admin/kiosk-releases", "/admin/newsletters/send", "/admin/subscription-models",
+    "/admin/kiosk-releases", "/admin/newsletters/send",
     "/admin/mail/",  # system email templates (controllers/email_admin_controller.py)
 )
-_MONEY_PREFIXES = ("/admin/payouts", "/admin/invoices", "/admin/settlements")
+# Finance runs payouts, invoices (and the invoice profile printed on them), cafe
+# subscriptions and the plans cafes buy. Payout settings stay with settings.write above
+# because they hold the RazorpayX keys.
+_MONEY_PREFIXES = ("/admin/payouts", "/admin/invoices", "/admin/settlements", "/admin/subscription-models")
 _MONEY_RE = re.compile(r"^/admin/vendors/\d+/subscriptions")
 _VENDOR_RE = re.compile(r"^/admin/vendors/\d+/?$")
 
@@ -399,6 +402,10 @@ _TARGET_RES = (
     (re.compile(r"^/admin/invoices/(\d+)"), "invoice"),
     (re.compile(r"^/admin/followups/(\d+)"), "followup"),
     (re.compile(r"^/admin/onboarding-leads/(\d+)"), "lead"),
+    (re.compile(r"^/admin/winback/(\d+)"), "vendor"),
+    (re.compile(r"^/admin/subscription-models/([a-z0-9_]+)"), "plan"),
+    (re.compile(r"^/collaborators/([0-9a-f-]{36})"), "partner"),
+    (re.compile(r"^/products/([0-9a-f-]{36})"), "product"),
     (re.compile(r"^/admin/team-users/(\d+)"), "admin_user"),
     (re.compile(r"^/admin/email/templates/([a-z0-9_]+)"), "email_template"),
     (re.compile(r"^/admin/mail/templates/([a-z0-9_.]+)"), "system_email_template"),

@@ -20,7 +20,12 @@ adds tables and indexes: `admin_users`, `admin_sessions`, `admin_audit_log`, `ad
   Calls with the key alone keep working, so other services are not affected.
 
 Roles and what they can change: owner (all), admin (all except owner accounts), operations (cafes,
-documents, follow-ups), finance (payouts, invoices, subscriptions), viewer (nothing).
+onboarding leads, win-back, documents, follow-ups, partners, products and the games catalog), finance
+(payouts, invoices and the invoice profile, cafe subscriptions and plans), viewer (nothing). Payout
+settings, email and system email templates, WhatsApp, newsletter, push notifications and kiosk releases
+need settings.write (owner, admin). Partner (`/collaborators`), product (`/products`) and game catalog
+writes (`POST /games`, `/games/batch`, `/games/add-image`) now also need the super admin key and a
+member session; the console proxy sends both.
 
 ## Follow-ups and email
 

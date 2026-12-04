@@ -31,11 +31,40 @@ STRONG = "Correct-Horse-42"
     ("POST", "/admin/payouts/mark-paid", "money.write"),
     ("POST", "/admin/invoices", "money.write"),
     ("PUT", "/admin/payouts/settings", "settings.write"),
-    ("PUT", "/admin/invoices/profile", "settings.write"),
+    ("PUT", "/admin/invoices/profile", "money.write"),
     ("PUT", "/admin/email/templates/document_reminder", "settings.write"),
     ("POST", "/admin/email/templates/document_reminder/preview", None),
     ("POST", "/admin/email/test", "settings.write"),
-    ("PUT", "/admin/subscription-models", "settings.write"),
+    ("PUT", "/admin/subscription-models", "money.write"),
+    ("DELETE", "/admin/subscription-models/pro_plan", "money.write"),
+    ("POST", "/admin/payouts/settings/test", "settings.write"),
+    ("POST", "/admin/payouts/vendors/7/bank/verify", "money.write"),
+    ("POST", "/admin/invoices/3/void", "money.write"),
+    ("POST", "/admin/settlements/daily/settle", "money.write"),
+    ("GET", "/admin/analytics/revenue", None),
+    ("PATCH", "/admin/onboarding-leads/4", "cafes.write"),
+    ("POST", "/admin/onboarding-leads/4/email", "cafes.write"),
+    ("POST", "/admin/onboarding-leads/4/email/preview", None),
+    ("PATCH", "/admin/winback/7", "cafes.write"),
+    ("POST", "/admin/winback/bulk", "cafes.write"),
+    ("POST", "/admin/winback/7/offer", "cafes.write"),
+    ("POST", "/admin/winback/7/email/preview", None),
+    ("PUT", "/admin/mail/templates/gamer.booking_confirmed/draft", "settings.write"),
+    ("POST", "/admin/mail/templates/gamer.booking_confirmed/publish", "settings.write"),
+    ("POST", "/admin/mail/test-send", "settings.write"),
+    ("PUT", "/admin/mail/settings", "settings.write"),
+    ("DELETE", "/admin/mail/suppressions", "settings.write"),
+    ("POST", "/admin/mail/preview", None),
+    ("GET", "/admin/mail/log", None),
+    ("GET", "/admin/email/log", None),
+    ("POST", "/admin/kiosk-releases", "settings.write"),
+    ("PUT", "/admin/notification-context", "settings.write"),
+    ("POST", "/admin/newsletters/send", "settings.write"),
+    ("POST", "/collaborators", "cafes.write"),
+    ("DELETE", "/products/0b6c4f7e-1111-4c1a-9e1e-0123456789ab", "cafes.write"),
+    ("POST", "/games", "cafes.write"),
+    ("POST", "/games/add-image", "cafes.write"),
+    ("GET", "/collaborators", None),
     ("GET", "/admin/team-users", "team.manage"),
     ("GET", "/admin/audit", "audit.read"),
     ("POST", "/admin/auth/password", None),
@@ -43,6 +72,25 @@ STRONG = "Correct-Horse-42"
 ])
 def test_permission_for(method, path, expected):
     assert permission_for(method, path) == expected
+
+
+def test_role_descriptions_match_permissions():
+    """Settings > Team & roles promises these; keep them true."""
+    finance_areas = [("PUT", "/admin/subscription-models"), ("PUT", "/admin/invoices/profile"),
+                     ("POST", "/admin/payouts/mark-paid"), ("POST", "/admin/vendors/7/subscriptions/change")]
+    for method, path in finance_areas:
+        assert can("finance", permission_for(method, path)), path
+        assert not can("operations", permission_for(method, path)), path
+    ops_areas = [("POST", "/admin/vendors/7/documents/verify"), ("PATCH", "/admin/onboarding-leads/4"),
+                 ("PATCH", "/admin/winback/7"), ("POST", "/admin/followups"), ("POST", "/collaborators"), ("POST", "/games")]
+    for method, path in ops_areas:
+        assert can("operations", permission_for(method, path)), path
+        assert not can("finance", permission_for(method, path)), path
+    for method, path in finance_areas + ops_areas + [("PUT", "/admin/mail/settings"), ("PUT", "/admin/payouts/settings")]:
+        assert not can("viewer", permission_for(method, path)), path
+    for role in ("operations", "finance", "viewer"):
+        assert not can(role, permission_for("PUT", "/admin/payouts/settings"))
+        assert not can(role, permission_for("POST", "/admin/mail/templates/x/publish"))
 
 
 def test_roles():

@@ -9,6 +9,10 @@ import json
 
 vendor_games_bp = Blueprint('vendor_games', __name__)
 
+# Adding games to the shared catalog (and uploading their covers) is a super admin console
+# action: it needs SUPER_ADMIN_API_KEY plus a member whose role has cafes.write.
+from controllers.super_admin_controller import require_super_admin  # noqa: E402
+
 
 # *** ROUTE 1: checking routes working ***
 @vendor_games_bp.route('/games/health', methods=['GET'])
@@ -132,6 +136,7 @@ def test_cloudinary_connection():
         
         # Route 3: Add cover image upload route
 @vendor_games_bp.route('/games/add-image', methods=['POST'])
+@require_super_admin
 def add_cover_image():
     """
     Upload cover image to Cloudinary
@@ -279,6 +284,7 @@ def list_vendors_for_game(game_id):
     }), 200
 
 @vendor_games_bp.route('/games', methods=['POST'])
+@require_super_admin
 def create_game():
     data = request.get_json(silent=True) or {}
     try:
@@ -307,6 +313,7 @@ def create_game():
         return jsonify({"message": str(e)}), 400
 
 @vendor_games_bp.route('/games/batch', methods=['POST'])
+@require_super_admin
 def create_games_batch():
     data = request.get_json()
 
