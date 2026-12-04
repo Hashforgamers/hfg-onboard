@@ -47,6 +47,7 @@ import io
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from flask_mail import Message
+from services.hash_mail import render as render_email, send_template
 from db.extensions import mail
 from services.email_template import build_hfg_email_html
 
@@ -2186,26 +2187,32 @@ class VendorService:
     
     
     @staticmethod
+    def _welcome_context(vendor, password, email, pin_code, parent_email=None, activated=False):
+        dashboard_url = (os.getenv("SELF_ONBOARD_DASHBOARD_URL") or os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com").rstrip("/")
+        return {
+            "owner_name": vendor.owner_name or "there",
+            "cafe_name": vendor.cafe_name or "your cafe",
+            "vendor_id": vendor.id,
+            "login_email": email,
+            "password": password or "",
+            "pin_code": pin_code,
+            "parent_email": parent_email if parent_email and parent_email != email else "",
+            "dashboard_url": dashboard_url,
+            "activated": bool(activated),
+            "status_label": "Active" if activated else "Pending verification",
+        }
+
+    @staticmethod
     def send_welcome_email(vendor, password, email, pin_code, parent_email=None, activated=False):
-        """Send standardized onboarding email with vendor credentials."""
+        """Send the onboarding email (super admin template vendor.welcome)."""
         try:
-            html_body = VendorService.build_welcome_email_html(vendor, password, email, pin_code, parent_email, activated)
-            text_body = VendorService.build_welcome_email_text(vendor, password, email, pin_code, parent_email, activated)
-            msg = Message(
-                subject=f"Welcome to Hash For Gamers | {vendor.cafe_name}",
-                sender=current_app.config.get('MAIL_DEFAULT_SENDER', 'noreply@hashforgamers.com'),
-                recipients=[email]
-            )
-            msg.body = text_body
-            msg.html = build_hfg_email_html(
-                subject=msg.subject,
-                content_html=html_body,
-                preview_text=f"Your cafe {vendor.cafe_name} onboarding is complete.",
-                heading="Your cafe is ready" if activated else "Welcome to Hash",
-            )
             # Complete dispatch before reporting delivery; daemon threads can be lost
             # when a worker restarts after the onboarding response.
-            mail.send(msg)
+            send_template(
+                "vendor.welcome", [email],
+                VendorService._welcome_context(vendor, password, email, pin_code, parent_email, activated),
+                raise_errors=True,
+            )
             current_app.logger.info("Welcome email sent for vendor %s", vendor.id)
             return True
         except Exception:
@@ -2214,82 +2221,12 @@ class VendorService:
 
     @staticmethod
     def build_welcome_email_text(vendor, password, email, pin_code, parent_email=None, activated=False):
-        dashboard_url = (os.getenv("SELF_ONBOARD_DASHBOARD_URL") or os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com").rstrip("/")
-        password_line = (
-            f"Password: {password}"
-            if password
-            else "Password: Use your existing password. If forgotten, reset from login."
-        )
-
-        lines = [
-            "Welcome to Hash For Gamers",
-            "",
-            f"Hello {vendor.owner_name},",
-            "",
-            f"Your cafe '{vendor.cafe_name}' has been onboarded successfully.",
-            "",
-            "Your dashboard access",
-            f"Login Email: {email}",
-            password_line,
-            f"Vendor PIN: {pin_code}",
-            "",
-            f"Dashboard: {dashboard_url}",
-            f"Vendor ID: {vendor.id}",
-            "Status: Active" if activated else "Status: Pending Verification",
-            "Sign in, select your cafe, and enter the Vendor PIN. Open Subscription to choose and buy a plan." if activated else "We will notify you when verification is complete.",
-        ]
-        if parent_email and parent_email != email:
-            lines.append(f"Parent Account Email: {parent_email}")
-        lines.extend([
-            "",
-            "Please keep credentials confidential.",
-            "If you did not request this onboarding, contact Hash support immediately.",
-            "",
-            "The Hash For Gamers team"
-        ])
-        return "\n".join(lines)
+        return render_email("vendor.welcome", VendorService._welcome_context(vendor, password, email, pin_code, parent_email, activated)).text
 
     @staticmethod
     def build_welcome_email_html(vendor, password, email, pin_code, parent_email=None, activated=False):
-        """Build welcome email content fragment (wrapped by shared HFG template)."""
-        dashboard_url = (os.getenv("SELF_ONBOARD_DASHBOARD_URL") or os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com").rstrip("/")
-        credentials = [
-            ("Login email", email),
-            ("Password", password or "Use your existing password. If forgotten, reset from login."),
-            ("Cafe PIN", pin_code),
-        ]
-        if parent_email and parent_email != email:
-            credentials.append(("Parent account email", parent_email))
-        rows = "".join(
-            f'<tr><td style="padding:12px 16px;color:#e5e7eb;">'
-            f'<div style="font-size:12px;line-height:1.5;color:#b8c5d6;">{html.escape(label)}</div>'
-            f'<div style="margin-top:3px;font-size:17px;line-height:1.5;font-weight:700;'
-            f'color:#f8fafc;word-break:break-word;overflow-wrap:anywhere;">{html.escape(str(value))}</div>'
-            f'</td></tr>' for label, value in credentials
-        )
-        status = "Active" if activated else "Pending verification"
-        next_step = (
-            "Sign in with these details, select your cafe, and enter your cafe PIN. "
-            "Then open Subscription to choose and buy your plan."
-            if activated else "Your account is created. We will notify you when verification is complete."
-        )
-        return f"""
-<p style="margin:0 0 12px;color:#e5e7eb;">Hello <strong>{html.escape(str(vendor.owner_name))}</strong>,</p>
-<p style="margin:0 0 16px;color:#e5e7eb;">Welcome to Hash. <strong>{html.escape(str(vendor.cafe_name))}</strong> has been onboarded successfully.</p>
-<p style="margin:0 0 20px;font-size:14px;color:#b8c5d6;">Cafe #{vendor.id} &nbsp;·&nbsp; {status}</p>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="#162235" style="table-layout:fixed;background-color:#162235;border:1px solid #334155;border-radius:10px;">
-{rows}
-</table>
-<p style="margin:20px 0;color:#e5e7eb;font-size:15px;line-height:1.6;">{next_step}</p>
-<table role="presentation" cellpadding="0" cellspacing="0" width="100%">
-<tr><td align="center" bgcolor="#2563eb" style="background-color:#2563eb;border-radius:8px;">
-<a href="{html.escape(dashboard_url, quote=True)}" style="display:block;padding:14px 20px;font-size:16px;line-height:1.5;font-weight:700;color:#ffffff;text-decoration:none;">Sign in to dashboard</a>
-</td></tr>
-</table>
-<p style="margin:20px 0 0;font-size:12px;line-height:1.6;color:#b8c5d6;">Keep your password and cafe PIN private. If you did not request this onboarding, contact Hash support.</p>
-"""
+        return render_email("vendor.welcome", VendorService._welcome_context(vendor, password, email, pin_code, parent_email, activated)).html
 
-      
     @staticmethod
     def send_deboard_notification(vendor_id):
         """Fetch vendor info and send a deboard warning email."""
@@ -2316,20 +2253,19 @@ class VendorService:
         owner_name = vendor.owner_name or "Vendor"
         cafe_name  = vendor.cafe_name  or f"Vendor #{vendor_id}"
 
-        html_body = VendorService._build_deboard_email_html(owner_name, cafe_name, vendor_id)
-
-        msg = Message(
-            subject=f"Important Notice: Your Cafe Account — {cafe_name}",
-            sender=current_app.config.get('MAIL_DEFAULT_SENDER', 'noreply@hashforgamers.com'),
-            recipients=[email]
-        )
-        msg.html = build_hfg_email_html(
-            subject=msg.subject,
-            content_html=html_body,
-            preview_text=f"Important account notice for {cafe_name}",
-        )
-
-        mail.send(msg)
+        send_template("vendor.removal_notice", [email], {
+            "owner_name": owner_name,
+            "cafe_name": cafe_name,
+            "vendor_id": vendor_id,
+            "deletion_items": [
+                "All bookings, transactions and payment records",
+                "Session schedules, games and console assignments",
+                "Cafe passes and user passes",
+                "Amenities, opening days and timings",
+                "Uploaded documents and business registration",
+                "Cafe settings and account data",
+            ],
+        }, raise_errors=True)
         current_app.logger.info(f"Deboard notification sent to {email} for vendor {vendor_id}")
 
         return {
@@ -2338,57 +2274,3 @@ class VendorService:
             'vendor_id': vendor_id,
             'cafe_name': cafe_name
         }
-
-    @staticmethod
-    def _build_deboard_email_html(owner_name: str, cafe_name: str, vendor_id: int) -> str:
-        """Build deboard warning content fragment (wrapped by shared HFG template)."""
-
-        deletion_items = [
-            "All bookings, transactions &amp; payment records",
-            "Session schedules, games &amp; console assignments",
-            "Cafe passes &amp; user passes",
-            "Amenities, opening days &amp; timing configuration",
-            "Uploaded documents &amp; business registration",
-            "Cafe settings and associated account data",
-        ]
-
-        deletion_rows = "".join([
-            f"""
-                <tr>
-                  <td style="padding:6px 0;border-bottom:1px solid #1a1a1a;">
-                    <span style="color:#ff4444;margin-right:10px;">&#10005;</span>
-                    <span style="color:#aaaaaa;font-size:13px;">{item}</span>
-                  </td>
-                </tr>"""
-            for item in deletion_items
-        ])
-
-        return f"""
-<p style="margin:0 0 10px 0;color:#e5e7eb;">
-  Dear <strong>{html.escape(str(owner_name))}</strong>,
-</p>
-<p style="margin:0 0 12px 0;color:#cbd5e1;line-height:1.7;">
-  We are reaching out regarding your gaming cafe <strong>{html.escape(str(cafe_name))}</strong> (ID: #{vendor_id}).
-</p>
-<div style="border:1px solid #7f1d1d;background:#2b0b10;border-radius:8px;padding:14px;margin:0 0 16px 0;">
-  <div style="font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:#fca5a5;font-weight:700;margin-bottom:6px;">
-    Account Notice
-  </div>
-  <div style="color:#fecaca;line-height:1.65;">
-    Your cafe account is flagged for removal from the Hash For Gamers platform. Associated data will be permanently deleted.
-  </div>
-</div>
-<div style="font-size:13px;font-weight:700;color:#22c55e;margin:0 0 8px 0;">What will be removed</div>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #1e2a44;border-radius:10px;background:#08142c;margin-bottom:14px;">
-  {deletion_rows}
-</table>
-<p style="margin:0 0 12px 0;color:#cbd5e1;line-height:1.7;">
-  If you believe this is an error, contact our support team immediately.
-</p>
-<a href="mailto:support@hashforgamers.co.in" style="display:inline-block;background:#7f1d1d;color:#fee2e2;text-decoration:none;padding:10px 14px;border-radius:8px;font-size:14px;font-weight:700;">
-  Contact Support
-</a>
-<p style="margin:14px 0 0 0;color:#94a3b8;font-size:12px;line-height:1.6;">
-  If you have questions about this change, contact Hash For Gamers support.
-</p>
-"""

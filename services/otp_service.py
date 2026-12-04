@@ -8,7 +8,7 @@ from flask_mail import Message
 from db.extensions import mail, redis_client, db
 from models.vendor import Vendor
 from models.vendorAccount import VendorAccount
-from services.email_template import build_hfg_email_html
+from services.hash_mail import send_template
 import logging
 from threading import Thread
 from datetime import datetime
@@ -77,73 +77,14 @@ class OTPService:
             # Prepare email
             page_name = "Bank Transfer" if page_type == "bank_transfer" else "Payout History"
             
-            msg = Message(
-                subject=f'Verify access to {page_name} | Hash For Gamers',
-                recipients=[vendor_email],
-                sender=current_app.config['MAIL_DEFAULT_SENDER']
-            )
-            
-            otp_html = f"""
-            <p style="margin:0 0 12px 0;color:#e5e7eb;">Hello <strong>{html.escape(str(vendor_name))}</strong>,</p>
-            <p style="margin:0 0 14px 0;color:#cbd5e1;line-height:1.7;">
-                You are trying to access <strong>{page_name}</strong> for <strong>{html.escape(str(cafe_name))}</strong>.
-                Enter the verification code below to continue.
-            </p>
-            <div style="background:#0a1f45;border:1px solid #1d4ed8;border-radius:10px;padding:18px;text-align:center;margin:16px 0;">
-                <div style="color:#93c5fd;font-size:13px;margin-bottom:6px;">Verification code</div>
-                <div style="color:#ffffff;font-size:30px;letter-spacing:5px;font-weight:700;">{otp}</div>
-            </div>
-            <div style="background:#2b170a;border:1px solid #7c2d12;border-radius:8px;padding:12px;color:#fcd34d;line-height:1.65;">
-                <strong>Important:</strong>
-                <ul style="margin:8px 0 0 18px;padding:0;">
-                    <li>This OTP is valid for 5 minutes.</li>
-                    <li>Never share this OTP with anyone.</li>
-                    <li>Hash For Gamers support will never ask for your OTP.</li>
-                    <li>If you did not request this, you can ignore this email.</li>
-                </ul>
-            </div>
-            <p style="margin:14px 0 0 0;color:#94a3b8;font-size:12px;">
-                This is an automated security email from Hash For Gamers dashboard.
-            </p>
-            """
-            msg.html = build_hfg_email_html(
-                subject=msg.subject,
-                content_html=otp_html,
-                preview_text=f"Confirm access to {page_name}. Your code is valid for 5 minutes.",
-            )
-            
-            msg.body = f"""
-Verify your identity | Hash For Gamers
-
-Hello {vendor_name},
-
-You are trying to access the {page_name} section for {cafe_name}. For security purposes, enter the verification code below:
-
-OTP: {otp}
-
-Important:
-- This OTP is valid for 5 minutes only
-- Never share this OTP with anyone
-- Hash For Gamers support will never ask for your OTP
-- If you didn't request this access, please ignore this email
-
-Why do we send this OTP?
-We protect sensitive areas like payment and banking information with additional security to keep your account safe.
-
-Best regards,
-Hash For Gamers Team
-
----
-This is an automated security email. Please do not reply.
-"""
-            
-            # CRITICAL: Send email asynchronously in background thread
-            # This allows the API to return immediately (50-100ms instead of 1500-3000ms)
-            Thread(
-                target=send_async_email,
-                args=(current_app._get_current_object(), msg),
-                daemon=True
-            ).start()
+            # Sent in the background so the API returns immediately.
+            send_template("vendor.page_access_otp", [vendor_email], {
+                "owner_name": vendor_name,
+                "cafe_name": cafe_name,
+                "page_name": page_name,
+                "otp": otp,
+                "expiry_minutes": OTPService.OTP_EXPIRY_SECONDS // 60,
+            }, background=True)
             
             elapsed = (datetime.now() - start_time).total_seconds() * 1000
             logger.info(f"✅ OTP generated for vendor {vendor_id} ({vendor_email}) for {page_type} in {elapsed:.2f}ms")
