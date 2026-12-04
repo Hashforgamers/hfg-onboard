@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import text
+from flask import current_app, has_app_context
 
 from services.admin_auth import AdminAuthError, _session, ensure_tables, now_utc
 
@@ -132,7 +133,8 @@ def summary(session=None) -> dict:
                COUNT(*) FILTER (WHERE COALESCE(lower(status), '') = ANY(:review)) AS documents_to_review,
                COUNT(DISTINCT vendor_id) FILTER (WHERE lower(status) = 'rejected') AS cafes_awaiting_reupload
         FROM ({LATEST_DOCUMENTS_SQL}) d
-    """), {"review": list(REVIEW_DOC_STATUSES)}).mappings().one()
+        WHERE NOT (d.vendor_id = ANY(CAST(:parked AS integer[])))
+    """), {"review": list(REVIEW_DOC_STATUSES), "parked": _parked_ids(s)}).mappings().one()
     followups = s.execute(text("""
         SELECT COUNT(*) FILTER (WHERE status = 'open') AS open,
                COUNT(*) FILTER (WHERE status = 'open' AND due_at < date_trunc('day', now())) AS overdue,
@@ -177,6 +179,18 @@ def recent_cafes(limit: int = 6, session=None) -> list:
 
 # --- verification queue -----------------------------------------------------------------
 
+def _parked_ids(session) -> list:
+    """Win-back cafes not yet ready for a document review (see cafe_winback.PARKED_STAGES)."""
+    from services import cafe_winback
+    try:
+        with session.begin_nested():
+            return cafe_winback.parked_vendor_ids(session)
+    except Exception as exc:
+        if has_app_context():
+            current_app.logger.warning("winback_parked_lookup_failed exception_type=%s", type(exc).__name__)
+        return []
+
+
 def verification_queue(page=1, per_page=20, filter_by="needs_review", search="", session=None) -> dict:
     """Cafes whose documents need attention, oldest upload first, with their open follow-up."""
     s = _session(session)
@@ -188,7 +202,7 @@ def verification_queue(page=1, per_page=20, filter_by="needs_review", search="",
     }.get(filter_by)
     if not having:
         raise AdminAuthError("filter must be needs_review, awaiting_reupload or all")
-    params = {"review": list(REVIEW_DOC_STATUSES), "lim": per_page, "off": (page - 1) * per_page}
+    params = {"review": list(REVIEW_DOC_STATUSES), "lim": per_page, "off": (page - 1) * per_page, "parked": _parked_ids(s)}
     search_sql = ""
     if search:
         search_sql = "AND (v.cafe_name ILIKE :q OR v.owner_name ILIKE :q OR CAST(v.id AS TEXT) = :raw)"
@@ -203,14 +217,16 @@ def verification_queue(page=1, per_page=20, filter_by="needs_review", search="",
                    COUNT(*) FILTER (WHERE COALESCE(lower(d.status), '') = ANY(:review)) AS documents_to_review,
                    COUNT(*) FILTER (WHERE lower(d.status) = 'rejected') AS documents_rejected,
                    MIN(d.uploaded_at) FILTER (WHERE COALESCE(lower(d.status), '') = ANY(:review)) AS oldest_upload,
-                   MAX(d.uploaded_at) AS last_upload
+                   MAX(d.uploaded_at) AS last_upload,
+                   (v.id = ANY(CAST(:parked AS integer[]))) AS winback_parked
             FROM vendors v JOIN ({LATEST_DOCUMENTS_SQL}) d ON d.vendor_id = v.id LEFT JOIN ls ON ls.vendor_id = v.id
             WHERE TRUE {search_sql}
             GROUP BY v.id, v.cafe_name, v.owner_name, v.created_at, ls.status
             HAVING {having}
         )
     """
-    total = int(s.execute(text(base + "SELECT COUNT(*) FROM q"), params).scalar() or 0)
+    counted = s.execute(text(base + "SELECT COUNT(*) FILTER (WHERE NOT winback_parked) AS shown, COUNT(*) FILTER (WHERE winback_parked) AS parked FROM q"), params).mappings().one()
+    total = int(counted["shown"] or 0)
     rows = s.execute(text(base + """
         SELECT q.*, f.id AS followup_id, f.due_at AS followup_due_at, f.reminder_count AS followup_reminders,
                f.last_reminder_at AS followup_last_reminder_at
@@ -218,10 +234,14 @@ def verification_queue(page=1, per_page=20, filter_by="needs_review", search="",
             SELECT id, due_at, reminder_count, last_reminder_at FROM admin_followups
             WHERE vendor_id = q.vendor_id AND status = 'open' AND kind = 'document' ORDER BY due_at LIMIT 1
         ) f ON TRUE
+        WHERE NOT q.winback_parked
         ORDER BY COALESCE(q.oldest_upload, q.last_upload) ASC NULLS LAST, q.vendor_id
         LIMIT :lim OFFSET :off
     """), params).mappings().all()
-    return {"cafes": [_row(r) for r in rows], "pagination": _pagination(page, per_page, total)}
+    # Lost cafes wait in win-back (Identified / Contacted / Not interested) instead of filling
+    # this queue; the console links to them.
+    return {"cafes": [_row(r) for r in rows], "pagination": _pagination(page, per_page, total),
+            "winback_parked": int(counted["parked"] or 0)}
 
 
 # --- follow-ups -------------------------------------------------------------------------
