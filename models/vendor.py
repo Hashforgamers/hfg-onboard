@@ -17,6 +17,11 @@ from models.vendorPin import VendorPin
 from sqlalchemy import Text
 
 
+def clean_display_name(value):
+    """The display name a cafe set in dashboard Settings, trimmed; None when unset."""
+    return (value or '').strip() or None
+
+
 class Vendor(db.Model):
     __tablename__ = 'vendors'
     

@@ -24,7 +24,7 @@ from models.document import Document
 from models.passwordManager import PasswordManager
 from models.physicalAddress import PhysicalAddress
 from models.transaction import Transaction
-from models.vendor import Vendor
+from models.vendor import Vendor, clean_display_name
 from models.vendorPin import VendorPin
 from models.vendorStatus import VendorStatus
 
@@ -517,6 +517,7 @@ class SuperAdminService:
             db.session.query(
                 Vendor.id.label("vendor_id"),
                 Vendor.cafe_name,
+                Vendor.display_name,
                 Vendor.owner_name,
                 Vendor.account_id,
                 Vendor.created_at,
@@ -579,6 +580,7 @@ class SuperAdminService:
             query = query.filter(
                 or_(
                     Vendor.cafe_name.ilike(pattern),
+                    Vendor.display_name.ilike(pattern),
                     Vendor.owner_name.ilike(pattern),
                     ContactInfo.email.ilike(pattern),
                     ContactInfo.phone.ilike(pattern),
@@ -590,7 +592,7 @@ class SuperAdminService:
 
         total = query.count()
         ordering = {
-            "name": (func.lower(Vendor.cafe_name).asc(), Vendor.id.asc()),
+            "name": (func.lower(func.coalesce(func.nullif(func.trim(Vendor.display_name), ""), Vendor.cafe_name)).asc(), Vendor.id.asc()),
             "oldest": (Vendor.created_at.asc(), Vendor.id.asc()),
             "updated": (latest_status.c.status_updated_at.desc().nullslast(), Vendor.id.desc()),
         }.get((sort or "").strip().lower(), (Vendor.created_at.desc(), Vendor.id.desc()))
@@ -635,6 +637,7 @@ class SuperAdminService:
                 {
                     "vendor_id": row.vendor_id,
                     "cafe_name": row.cafe_name,
+                    "display_name": clean_display_name(row.display_name),
                     "owner_name": row.owner_name,
                     "account_id": row.account_id,
                     # Keep operational status (manual activate/deactivate) independent
@@ -985,7 +988,7 @@ class SuperAdminService:
         if search:
             base_sql += (
                 " AND ("
-                "v.cafe_name ILIKE :search OR v.owner_name ILIKE :search OR "
+                "v.cafe_name ILIKE :search OR v.display_name ILIKE :search OR v.owner_name ILIKE :search OR "
                 "cast(v.id as text) ILIKE :search OR p.name ILIKE :search"
                 ")"
             )
@@ -999,6 +1002,7 @@ class SuperAdminService:
             SELECT s.id,
                    s.vendor_id,
                    v.cafe_name,
+                   v.display_name,
                    v.owner_name,
                    s.status,
                    p.code AS package_code,
@@ -1027,6 +1031,7 @@ class SuperAdminService:
                     "id": row["id"],
                     "vendor_id": row["vendor_id"],
                     "cafe_name": row["cafe_name"],
+                    "display_name": clean_display_name(row["display_name"]),
                     "owner_name": row["owner_name"],
                     "status": row_status,
                     "is_active": SuperAdminService._subscription_is_effective(
@@ -1332,6 +1337,7 @@ class SuperAdminService:
         return {
             "vendor_id": vendor.id,
             "cafe_name": vendor.cafe_name,
+            "display_name": clean_display_name(vendor.display_name),
             "owner_name": vendor.owner_name,
             "description": vendor.description,
             "account_id": vendor.account_id,
