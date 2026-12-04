@@ -15,6 +15,7 @@ from services.meta_capi import send_registration
 from werkzeug.utils import secure_filename
 import json
 from flask_mail import Message
+from services.hash_mail import send_template
 from services.cloudinary_services import CloudinaryGameImageService
 from models.document import Document
 from services.document_files import DocumentFileError, file_response, parse_stored_url, validate_document_file
@@ -921,45 +922,11 @@ def send_self_onboard_email_otp():
         redis_client.setex(cooldown_key, SELF_ONBOARD_OTP_COOLDOWN_SECONDS, "1")
         redis_client.delete(_self_onboard_verify_key(email))
 
-        msg = Message(
-            subject="Verify your email | Hash For Gamers",
-            recipients=[email],
-            sender=current_app.config.get("MAIL_DEFAULT_SENDER"),
-        )
-        msg.body = (
-            f"Hello,\n\n"
-            f"Enter {otp} to verify your email and continue setting up your cafe.\n"
-            f"Cafe: {cafe_name}\n\n"
-            f"This OTP expires in {SELF_ONBOARD_OTP_EXPIRY_SECONDS // 60} minutes.\n"
-            f"If you did not request this, you can ignore this email.\n\n"
-            "Team Hash"
-        )
-        otp_html = f"""
-        <div style="font-family:Arial,Helvetica,sans-serif;line-height:1.7;color:#e5e7eb;max-width:560px;margin:0 auto;">
-          <p style="margin:0 0 12px 0;color:#cbd5e1;">Enter the verification code below to continue setting up your cafe:</p>
-
-          <div style="margin:0 0 14px 0;">
-            <span style="display:inline-block;background:#f8fafc;border:1px solid #dbeafe;border-radius:10px;padding:12px 18px;color:#0f172a;font-size:30px;font-weight:700;letter-spacing:5px;">
-              {otp}
-            </span>
-          </div>
-
-          <div style="background:#08142c;border:1px solid #1e3a8a;border-radius:10px;padding:12px 14px;margin:0 0 12px 0;">
-            <p style="margin:0 0 6px 0;color:#93c5fd;font-size:13px;text-transform:uppercase;letter-spacing:.06em;">Cafe</p>
-            <p style="margin:0;color:#f8fafc;font-size:16px;font-weight:700;">{html.escape(cafe_name)}</p>
-          </div>
-
-          <p style="margin:0 0 8px 0;color:#cbd5e1;">This OTP expires in {SELF_ONBOARD_OTP_EXPIRY_SECONDS // 60} minutes.</p>
-          <p style="margin:0;color:#94a3b8;font-size:13px;">If you did not request this, ignore this email.</p>
-        </div>
-        """
-        msg.html = build_hfg_email_html(
-            subject=msg.subject,
-            content_html=otp_html,
-            preview_text="Verify your email to continue setting up your cafe.",
-        )
-
-        mail.send(msg)
+        send_template("vendor.email_verification", [email], {
+            "otp": otp,
+            "cafe_name": cafe_name,
+            "expiry_minutes": SELF_ONBOARD_OTP_EXPIRY_SECONDS // 60,
+        }, raise_errors=True)
 
         return jsonify({
             "success": True,

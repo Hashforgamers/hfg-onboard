@@ -94,13 +94,13 @@ def test_active_cafe_credentials_and_schedule(app):
     body = messages[0].body
     password = next(line.removeprefix('Password: ') for line in body.splitlines() if line.startswith('Password: '))
     assert check_password_hash(PasswordManager.query.one().password, password)
-    assert 'Vendor PIN:' in body and 'Status: Active' in body and 'buy a plan' in body
+    assert 'Cafe PIN:' in body and 'Status: Active' in body and 'pick a plan' in body
     assert [row.slot_duration for row in VendorDaySlotConfig.query.order_by(VendorDaySlotConfig.day)] == [60, 30]
     assert Slot.query.count() == 4
     assert routes.redis_client.get('self_onboard:verify_token:proof') is None
     # Run the real login-service against the freshly onboarded account in a
     # separate interpreter because both services use top-level models packages.
-    pin = next(line.removeprefix('Vendor PIN: ') for line in body.splitlines() if line.startswith('Vendor PIN: '))
+    pin = next(line.removeprefix('Cafe PIN: ') for line in body.splitlines() if line.startswith('Cafe PIN: '))
     login_script = """
 import json, sys
 from flask import Flask

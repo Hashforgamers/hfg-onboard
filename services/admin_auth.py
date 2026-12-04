@@ -85,6 +85,7 @@ _SETTINGS_PREFIXES = (
     "/admin/payouts/settings", "/admin/invoices/profile", "/admin/whatsapp/config",
     "/admin/email/settings", "/admin/email/templates", "/admin/notification-context",
     "/admin/kiosk-releases", "/admin/newsletters/send", "/admin/subscription-models",
+    "/admin/mail/",  # system email templates (controllers/email_admin_controller.py)
 )
 _MONEY_PREFIXES = ("/admin/payouts", "/admin/invoices", "/admin/settlements")
 _MONEY_RE = re.compile(r"^/admin/vendors/\d+/subscriptions")
@@ -400,6 +401,7 @@ _TARGET_RES = (
     (re.compile(r"^/admin/onboarding-leads/(\d+)"), "lead"),
     (re.compile(r"^/admin/team-users/(\d+)"), "admin_user"),
     (re.compile(r"^/admin/email/templates/([a-z0-9_]+)"), "email_template"),
+    (re.compile(r"^/admin/mail/templates/([a-z0-9_.]+)"), "system_email_template"),
 )
 
 

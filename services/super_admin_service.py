@@ -12,6 +12,7 @@ import requests
 from flask import current_app
 from flask_mail import Message
 from services.document_files import preview_kind
+from services.hash_mail import render as render_email, send_template
 from sqlalchemy import String, and_, bindparam, case, cast, func, inspect, literal_column, or_, text
 from werkzeug.security import generate_password_hash
 
@@ -1450,51 +1451,16 @@ class SuperAdminService:
                 emails = SuperAdminService._resolve_vendor_emails(vendor)
                 recipient = emails.get("recipient")
                 if recipient:
-                    safe_cafe = html.escape(vendor.cafe_name or "Your cafe")
-                    safe_status = html.escape(target_status.title())
-                    docs_html = "".join(
-                        f"<li style='margin:4px 0;color:#e2e8f0;'>{html.escape((doc.document_type or '').replace('_', ' ').title())}</li>"
-                        for doc in docs
-                    )
-                    action_note = (
-                        "Please upload the corrected document again from Dashboard Settings."
-                        if target_status == "rejected"
-                        else "No further action is required."
-                    )
-                    msg = Message(
-                        subject=f"Document review: {target_status.title()} | Hash For Gamers",
-                        recipients=[recipient],
-                    )
-                    msg.body = (
-                        f"Hello {vendor.owner_name or vendor.cafe_name or 'Partner'},\n\n"
-                        f"Document status updated for {vendor.cafe_name or 'your cafe'}.\n"
-                        f"Status: {target_status}\n"
-                        f"Documents: {', '.join([(doc.document_type or '').replace('_', ' ').title() for doc in docs])}\n"
-                        f"Vendor status: {next_status}\n\n"
-                        f"{action_note}\n\n"
-                        "The Hash For Gamers team"
-                    )
-                    msg.html = build_hfg_email_html(
-                        subject=f"Document {target_status.title()} Update",
-                        content_html=f"""
-                          <p style="margin:0 0 12px 0;color:#cbd5e1;">Hello {html.escape(vendor.owner_name or vendor.cafe_name or "Partner")},</p>
-                          <p style="margin:0 0 12px 0;color:#cbd5e1;">
-                            Your document review status has been updated for <strong>{safe_cafe}</strong>.
-                          </p>
-                          <div style="margin:12px 0;padding:12px;border:1px solid #1e293b;border-radius:10px;background:#0f172a;">
-                            <p style="margin:0 0 8px 0;color:#94a3b8;">Review Status</p>
-                            <p style="margin:0;font-size:20px;font-weight:700;color:#e2e8f0;">{safe_status}</p>
-                          </div>
-                          <p style="margin:0 0 8px 0;color:#94a3b8;">Updated Documents</p>
-                          <ul style="margin:0 0 12px 16px;padding:0;">{docs_html}</ul>
-                          <p style="margin:0 0 12px 0;color:#cbd5e1;">
-                            Vendor account status: <strong>{html.escape(next_status)}</strong>
-                          </p>
-                          <p style="margin:0;color:#94a3b8;">{html.escape(action_note)}</p>
-                        """,
-                        preview_text=f"Document status updated to {target_status.title()} for {vendor.cafe_name or 'your cafe'}.",
-                    )
-                    mail.send(msg)
+                    send_template("vendor.document_review", [recipient], {
+                        "owner_name": vendor.owner_name or vendor.cafe_name or "there",
+                        "cafe_name": vendor.cafe_name or "your cafe",
+                        "review_status": target_status.title(),
+                        "review_status_lower": target_status.lower(),
+                        "is_rejected": target_status == "rejected",
+                        "documents": [(doc.document_type or "").replace("_", " ").title() for doc in docs],
+                        "account_status": str(next_status or "").replace("_", " ").capitalize(),
+                        "dashboard_url": (os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com"),
+                    }, raise_errors=True)
         except Exception as mail_exc:
             current_app.logger.warning(
                 "verify_documents email notify failed vendor_id=%s status=%s err=%s",
@@ -1715,33 +1681,13 @@ class SuperAdminService:
                     recipient = (contact.email or "").strip().lower() if contact and contact.email else None
 
                 if recipient:
-                    msg = Message(
-                        subject="Your dashboard password has been reset | Hash For Gamers",
-                        recipients=[recipient],
-                    )
-                    msg.body = (
-                        f"Hello {vendor.owner_name or 'Partner'},\n\n"
-                        f"A Hash administrator has reset your dashboard password.\n"
-                        f"Cafe: {vendor.cafe_name}\n"
-                        f"Login email: {recipient}\n"
-                        f"Temporary password: {password}\n\n"
-                        "Sign in with the temporary password and set a new password to continue. If you did not expect this change, contact support.\n"
-                        "Team Hash"
-                    )
-                    msg.html = build_hfg_email_html(
-                        subject=msg.subject,
-                        content_html=(
-                            f"<p>Hello {html.escape(vendor.owner_name or 'Partner')},</p>"
-                            f"<p>A Hash administrator has reset the dashboard password for <strong>{html.escape(vendor.cafe_name or f'Cafe #{vendor_id}')}</strong>.</p>"
-                            "<ul>"
-                            f"<li>Login email: <strong>{html.escape(recipient)}</strong></li>"
-                            f"<li>Temporary password: <strong>{html.escape(password)}</strong></li>"
-                            "</ul>"
-                            "<p>Sign in with the temporary password and set a new password to continue. If you did not expect this change, contact support.</p>"
-                        ),
-                        preview_text="Your temporary dashboard password is ready. Set a new password when you sign in.",
-                    )
-                    mail.send(msg)
+                    send_template("vendor.password_reset_by_admin", [recipient], {
+                        "owner_name": vendor.owner_name or "there",
+                        "cafe_name": vendor.cafe_name or f"Cafe #{vendor_id}",
+                        "login_email": recipient,
+                        "temporary_password": password,
+                        "dashboard_url": (os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com"),
+                    }, raise_errors=True)
                     notified_to = recipient
             except Exception as exc:
                 current_app.logger.warning("Password reset email failed for vendor %s: %s", vendor_id, exc)
@@ -1831,42 +1777,17 @@ class SuperAdminService:
         expires_at = datetime.now(timezone.utc) + timedelta(hours=ttl_hours)
         claim_url = f"{onboard_base}/api/promotions/early-onboard/claim?token={token}"
 
-        subject = f"Hash For Gamers · {offer_name} Promotion · {vendor.cafe_name}"
-        msg = Message(
-            subject=subject,
-            sender=sender_email,
-            recipients=[recipient],
-            reply_to=support_email,
-        )
-        msg.body = SuperAdminService._build_early_onboard_offer_email_text(
-            owner_name=vendor.owner_name or "Partner",
-            cafe_name=vendor.cafe_name or f"Cafe #{vendor.id}",
-            login_email=login_email,
-            dashboard_url=dashboard_url,
-            claim_url=claim_url,
-            expires_at=expires_at,
-            support_email=support_email,
-            custom_message=custom_message,
-            offer_name=offer_name,
-        )
-        msg.html = build_hfg_email_html(
-            subject=subject,
-            content_html=SuperAdminService._build_early_onboard_offer_email_html(
-            owner_name=vendor.owner_name or "Partner",
-            cafe_name=vendor.cafe_name or f"Cafe #{vendor.id}",
-            login_email=login_email,
-            dashboard_url=dashboard_url,
-            claim_url=claim_url,
-            expires_at=expires_at,
-            support_email=support_email,
-            recipient_email=recipient,
-            custom_message=custom_message,
-            offer_name=offer_name,
-        ),
-            preview_text=f"{offer_name} promotion for {vendor.cafe_name}",
-        )
-
-        mail.send(msg)
+        send_template("vendor.promotion_offer", [recipient], {
+            "owner_name": vendor.owner_name or "there",
+            "cafe_name": vendor.cafe_name or f"Cafe #{vendor.id}",
+            "offer_name": offer_name,
+            "claim_url": claim_url,
+            "expires_at": expires_at.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC"),
+            "login_email": login_email,
+            "dashboard_url": dashboard_url,
+            "custom_message": custom_message or "",
+        }, raise_errors=True)
+        subject = render_email("vendor.promotion_offer", {"offer_name": offer_name, "cafe_name": vendor.cafe_name}).subject
 
         SuperAdminService._ensure_promotion_token_table()
         if SuperAdminService._has_table("vendor_promotion_tokens"):
@@ -2055,98 +1976,6 @@ class SuperAdminService:
             return False
 
     @staticmethod
-    def _build_early_onboard_offer_email_text(
-        owner_name: str,
-        cafe_name: str,
-        login_email: str,
-        dashboard_url: str,
-        claim_url: str,
-        expires_at: datetime,
-        support_email: str,
-        custom_message: Optional[str] = None,
-        offer_name: str = "Early Onboard",
-    ) -> str:
-        expiry_text = expires_at.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
-        lines = [
-            f"HASH FOR GAMERS | {offer_name.upper()} PROMOTION",
-            "",
-            f"Hello {owner_name or 'Partner'},",
-            "",
-            f"Your cafe '{cafe_name}' is eligible for the {offer_name} offer.",
-            *([f"A note from Hash For Gamers: {custom_message}"] if custom_message else []),
-            "Reply to this email with 'AVAIL' or click the one-time activation link below.",
-            "",
-            f"Claim your offer: {claim_url}",
-            f"Available until: {expiry_text}",
-            "",
-            "Your existing vendor credentials remain unchanged:",
-            f"- Dashboard: {dashboard_url}",
-            f"- Login email: {login_email}",
-            "",
-            "This link can be used once. Your existing login details remain unchanged.",
-            f"Need help? {support_email}",
-            "",
-            "Regards,",
-            "The Hash For Gamers team",
-        ]
-        return "\n".join(lines)
-
-    @staticmethod
-    def _build_early_onboard_offer_email_html(
-        owner_name: str,
-        cafe_name: str,
-        login_email: str,
-        dashboard_url: str,
-        claim_url: str,
-        expires_at: datetime,
-        support_email: str,
-        recipient_email: str,
-        custom_message: Optional[str] = None,
-        offer_name: str = "Early Onboard",
-    ) -> str:
-        safe_owner = html.escape(owner_name or "Partner")
-        safe_cafe = html.escape(cafe_name or "Cafe")
-        safe_login = html.escape(login_email or "")
-        safe_claim_url = html.escape(claim_url or "#")
-        safe_dashboard = html.escape(dashboard_url or "https://dashboard.hashforgamers.com")
-        safe_support = html.escape(support_email or "support@hashforgamers.co.in")
-        safe_recipient = html.escape(recipient_email or "")
-        safe_offer_name = html.escape(offer_name or "Promotion")
-        custom_note = (
-            f"<div style=\"margin:12px 0;padding:12px;border:1px solid #1e2a44;border-radius:10px;background:#08142c;color:#e2e8f0;\">{html.escape(custom_message).replace(chr(10), '<br />')}</div>"
-            if custom_message else ""
-        )
-        expiry_text = html.escape(expires_at.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC"))
-        return f"""
-<p style="margin:0 0 10px 0;color:#e5e7eb;">Hello <strong>{safe_owner}</strong>,</p>
-<p style="margin:0 0 12px 0;color:#cbd5e1;line-height:1.7;">
-  Your cafe <strong>{safe_cafe}</strong> is eligible for the <strong>{safe_offer_name}</strong> offer.
-</p>
-<p style="margin:0 0 14px 0;color:#cbd5e1;line-height:1.7;">
-  Reply to this email with <strong>AVAIL</strong> or use the one-time activation link below.
-</p>
-{custom_note}
-<a href="{safe_claim_url}" style="display:inline-block;background:#16a34a;color:#ffffff;text-decoration:none;padding:11px 18px;border-radius:8px;font-size:14px;font-weight:700;">
-  Claim your offer
-</a>
-<p style="margin:10px 0 16px 0;font-size:12px;color:#94a3b8;">Link expires: {expiry_text}</p>
-<div style="border:1px solid #1e2a44;border-radius:10px;padding:14px;background:#08142c;">
-  <div style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#22c55e;font-weight:700;margin-bottom:8px;">
-    Your dashboard access
-  </div>
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:14px;line-height:1.7;color:#e2e8f0;">
-    <tr><td style="padding:4px 0;color:#94a3b8;">Sent To</td><td style="padding:4px 0;">{safe_recipient}</td></tr>
-    <tr><td style="padding:4px 0;color:#94a3b8;">Dashboard</td><td style="padding:4px 0;"><a href="{safe_dashboard}" style="color:#60a5fa;text-decoration:none;">{safe_dashboard}</a></td></tr>
-    <tr><td style="padding:4px 0;color:#94a3b8;">Login Email</td><td style="padding:4px 0;"><strong>{safe_login}</strong></td></tr>
-  </table>
-</div>
-<p style="margin:12px 0 0 0;color:#94a3b8;font-size:13px;">This promotion does not change your password or cafe PIN.</p>
-<p style="margin:14px 0 0 0;color:#94a3b8;font-size:13px;">
-  Need help? Contact <a href="mailto:{safe_support}" style="color:#60a5fa;text-decoration:none;">{safe_support}</a>
-</p>
-"""
-
-    @staticmethod
     def _validate_newsletter_payload(topic: str, content: str):
         cleaned_topic = " ".join(str(topic or "").split()).strip()
         cleaned_content = SuperAdminService._normalize_newsletter_content(content)
@@ -2264,31 +2093,11 @@ class SuperAdminService:
         cafe_name = str(sample_target.get("cafe_name") or "Your Cafe")
         recipient = str(sample_target.get("recipient") or "")
         dashboard_url = (os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com").rstrip("/")
-        support_email = (os.getenv("MAIL_REPLY_TO") or os.getenv("MAIL_DEFAULT_SENDER") or "support@hashforgamers.co.in").strip()
-        subject = f"Hash For Gamers · {cleaned_topic}"
-
-        newsletter_content = SuperAdminService._build_newsletter_email_html(
-            topic=cleaned_topic,
-            content=cleaned_content,
-            owner_name=owner_name,
-            cafe_name=cafe_name,
-            recipient_email=recipient,
-            support_email=support_email,
-            dashboard_url=dashboard_url,
-        )
-        html_preview = build_hfg_email_html(
-            subject=subject,
-            content_html=newsletter_content,
-            preview_text=cleaned_topic,
-        )
-        text_preview = SuperAdminService._build_newsletter_email_text(
-            topic=cleaned_topic,
-            content=cleaned_content,
-            owner_name=owner_name,
-            cafe_name=cafe_name,
-            support_email=support_email,
-            dashboard_url=dashboard_url,
-        )
+        rendered = render_email("vendor.newsletter", {
+            "owner_name": owner_name, "cafe_name": cafe_name, "topic": cleaned_topic,
+            "content": cleaned_content, "dashboard_url": dashboard_url,
+        }, recipient=recipient)
+        subject, html_preview, text_preview = rendered.subject, rendered.html, rendered.text
 
         return True, "Preview generated", {
             "subject": subject,
@@ -2323,7 +2132,7 @@ class SuperAdminService:
         sender_email = (os.getenv("MAIL_DEFAULT_SENDER") or "support@hashforgamers.co.in").strip()
         support_email = (os.getenv("MAIL_REPLY_TO") or sender_email).strip()
         dashboard_url = (os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com").rstrip("/")
-        subject = f"Hash For Gamers · {cleaned_topic}"
+        subject = cleaned_topic
         campaign_id = f"nl_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(4)}"
 
         sent_count = 0
@@ -2339,33 +2148,10 @@ class SuperAdminService:
             owner_name = str(target.get("owner_name") or "Partner")
             cafe_name = str(target.get("cafe_name") or f"Cafe #{vendor_id}")
 
-            msg = Message(
-                subject=subject,
-                sender=sender_email,
-                recipients=[recipient],
-                reply_to=support_email,
-            )
-            msg.body = SuperAdminService._build_newsletter_email_text(
-                topic=cleaned_topic,
-                content=cleaned_content,
-                owner_name=owner_name,
-                cafe_name=cafe_name,
-                support_email=support_email,
-                dashboard_url=dashboard_url,
-            )
-            msg.html = build_hfg_email_html(
-                subject=subject,
-                content_html=SuperAdminService._build_newsletter_email_html(
-                topic=cleaned_topic,
-                content=cleaned_content,
-                owner_name=owner_name,
-                cafe_name=cafe_name,
-                recipient_email=recipient,
-                support_email=support_email,
-                dashboard_url=dashboard_url,
-            ),
-                preview_text=cleaned_topic,
-            )
+            newsletter_context = {
+                "owner_name": owner_name, "cafe_name": cafe_name, "topic": cleaned_topic,
+                "content": cleaned_content, "dashboard_url": dashboard_url,
+            }
 
             row_payload: Dict[str, Any] = {
                 "campaign_id": campaign_id,
@@ -2378,7 +2164,7 @@ class SuperAdminService:
                 "sent_by": sent_by,
             }
             try:
-                mail.send(msg)
+                send_template("vendor.newsletter", [recipient], newsletter_context, raise_errors=True)
                 sent_count += 1
             except Exception as exc:
                 failed_count += 1
@@ -2440,69 +2226,6 @@ class SuperAdminService:
         return True, f"Newsletter sent successfully to {sent_count} recipients.", response_payload
 
     @staticmethod
-    def _build_newsletter_email_text(
-        topic: str,
-        content: str,
-        owner_name: str,
-        cafe_name: str,
-        support_email: str,
-        dashboard_url: str,
-    ) -> str:
-        lines = [
-            "Updates from Hash For Gamers",
-            "",
-            f"Hello {owner_name or 'Partner'},",
-            "",
-            f"Cafe: {cafe_name or 'Your Cafe'}",
-            f"Topic: {topic}",
-            "",
-            content.strip(),
-            "",
-            f"Dashboard: {dashboard_url}",
-            f"Support: {support_email}",
-            "",
-            "Regards,",
-            "The Hash For Gamers team",
-        ]
-        return "\n".join(lines)
-
-    @staticmethod
-    def _build_newsletter_email_html(
-        topic: str,
-        content: str,
-        owner_name: str,
-        cafe_name: str,
-        recipient_email: str,
-        support_email: str,
-        dashboard_url: str,
-    ) -> str:
-        safe_topic = html.escape(topic or "")
-        safe_owner = html.escape(owner_name or "Partner")
-        safe_cafe = html.escape(cafe_name or "Your Cafe")
-        safe_recipient = html.escape(recipient_email or "")
-        safe_dashboard_url = html.escape(dashboard_url or "https://dashboard.hashforgamers.com")
-        safe_content_html = "<br/>".join(
-            html.escape(line)
-            for line in str(content or "").strip().splitlines()
-        ) or html.escape(str(content or ""))
-        return f"""
-<div style="font-size:16px;line-height:1.7;">
-  <p style="margin:0 0 10px 0;color:#e5e7eb;">Hello <strong>{safe_owner}</strong>,</p>
-  <p style="margin:0 0 12px 0;color:#cbd5e1;">Cafe: <strong style="color:#f8fafc;">{safe_cafe}</strong></p>
-  <p style="margin:0 0 12px 0;color:#94a3b8;">Sent to: <strong style="color:#e2e8f0;">{safe_recipient}</strong></p>
-  <div style="border:1px solid #1e2a44;border-radius:10px;padding:14px;background:#08142c;">
-    <div style="font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:#22c55e;font-weight:700;margin-bottom:8px;">{safe_topic}</div>
-    <div style="font-size:14px;line-height:1.75;color:#e2e8f0;">{safe_content_html}</div>
-  </div>
-  <div style="margin-top:14px;">
-    <a href="{safe_dashboard_url}" style="display:inline-block;background:#16a34a;color:#ffffff;text-decoration:none;padding:10px 16px;border-radius:8px;font-size:14px;font-weight:700;">
-      Open Dashboard
-    </a>
-  </div>
-</div>
-"""
-
-    @staticmethod
     def send_document_information_request(vendor_id: int, message: Optional[str] = None, sent_by: str = "super_admin"):
         vendor = Vendor.query.get(vendor_id)
         if not vendor:
@@ -2513,32 +2236,14 @@ class SuperAdminService:
             return False, "No vendor email available for notification", None
 
         requested_message = (message or "Please review your uploaded documents and provide the requested clarification.").strip()
-        safe_cafe = html.escape(vendor.cafe_name or "your cafe")
-        safe_owner = html.escape(vendor.owner_name or "Partner")
-        safe_message = html.escape(requested_message).replace("\n", "<br />")
-        subject = "Action required: registration information | Hash For Gamers"
-        sender_email = (os.getenv("MAIL_DEFAULT_SENDER") or "support@hashforgamers.co.in").strip()
-        support_email = (os.getenv("MAIL_REPLY_TO") or sender_email).strip()
-
         try:
-            msg = Message(subject=subject, recipients=[recipient], sender=sender_email, reply_to=support_email)
-            msg.body = (
-                f"Hello {vendor.owner_name or 'Partner'},\n\n"
-                f"Hash For Gamers needs more information to complete the registration for {vendor.cafe_name or 'your cafe'}.\n\n"
-                f"{requested_message}\n\n"
-                f"Please update the required documents from your dashboard or reply to this email.\n\nThe Hash For Gamers team"
-            )
-            msg.html = build_hfg_email_html(
-                subject="Information Requested for Your Registration",
-                content_html=f"""
-                  <p style='margin:0 0 12px;color:#cbd5e1;'>Hello {safe_owner},</p>
-                  <p style='margin:0 0 12px;color:#cbd5e1;'>We need more information to complete the registration for <strong>{safe_cafe}</strong>.</p>
-                  <div style='margin:12px 0;padding:12px;border:1px solid #1e293b;border-radius:10px;background:#0f172a;color:#cbd5e1;'>{safe_message}</div>
-                  <p style='margin:0;color:#94a3b8;'>Please update the required documents from your dashboard or reply to this email.</p>
-                """,
-                preview_text=f"Information requested for {vendor.cafe_name or 'your cafe'}.",
-            )
-            mail.send(msg)
+            send_template("vendor.info_request", [recipient], {
+                "owner_name": vendor.owner_name or "there",
+                "cafe_name": vendor.cafe_name or "your cafe",
+                "request_message": requested_message,
+                "dashboard_url": (os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com"),
+            }, raise_errors=True)
+            subject = render_email("vendor.info_request", {"cafe_name": vendor.cafe_name or "your cafe"}).subject
         except Exception as exc:
             current_app.logger.warning("Document information request email failed vendor_id=%s err=%s", vendor_id, exc)
             return False, "Unable to send the information request email", None
@@ -2565,42 +2270,13 @@ class SuperAdminService:
         support_email = (os.getenv("MAIL_REPLY_TO") or os.getenv("MAIL_DEFAULT_SENDER") or "support@hashforgamers.co.in").strip()
         dashboard_url = (os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com").rstrip("/")
         subscription_url = f"{dashboard_url}/subscription"
-        sender_email = (os.getenv("MAIL_DEFAULT_SENDER") or "support@hashforgamers.co.in").strip()
-        subject = f"Hash For Gamers · Action Required: Cafe Status ({vendor.cafe_name})"
-        msg = Message(
-            subject=subject,
-            sender=sender_email,
-            recipients=[recipient],
-            reply_to=support_email,
-        )
-        msg.body = SuperAdminService._build_deactivation_notice_email_text(
-            owner_name=vendor.owner_name or "Partner",
-            cafe_name=vendor.cafe_name or f"Cafe #{vendor.id}",
-            reason_text=reason_text,
-            losses=losses,
-            support_email=support_email,
-            subscription_url=subscription_url,
-        )
-        msg.html = build_hfg_email_html(
-            subject=subject,
-            content_html=SuperAdminService._build_deactivation_notice_email_html(
-            owner_name=vendor.owner_name or "Partner",
-            cafe_name=vendor.cafe_name or f"Cafe #{vendor.id}",
-            reason_text=reason_text,
-            losses=losses,
-            recipient_email=recipient,
-            support_email=support_email,
-            subscription_url=subscription_url,
-        ),
-            preview_text=f"Action required for {vendor.cafe_name}",
-        )
-        current_app.logger.info(
-            "Sending deactivation notice email vendor_id=%s recipient=%s html_len=%s",
-            vendor_id,
-            recipient,
-            len(msg.html or ""),
-        )
-        mail.send(msg)
+        send_template("vendor.deactivation_notice", [recipient], {
+            "owner_name": vendor.owner_name or "there",
+            "cafe_name": vendor.cafe_name or f"Cafe #{vendor.id}",
+            "reason": reason_text,
+            "losses": losses,
+            "subscription_url": subscription_url,
+        }, raise_errors=True)
 
         SuperAdminService._ensure_deactivation_notice_table()
         if SuperAdminService._has_table("vendor_deactivation_notifications"):
@@ -2626,100 +2302,10 @@ class SuperAdminService:
         return True, "Deactivation notice sent", {
             "vendor_id": int(vendor_id),
             "sent_to": recipient,
-            "mail_subject": subject,
-            "html_enabled": bool(msg.html),
+            "mail_subject": render_email("vendor.deactivation_notice", {"cafe_name": vendor.cafe_name or f"Cafe #{vendor.id}"}).subject,
+            "html_enabled": True,
             **summary,
         }
-
-    @staticmethod
-    def _build_deactivation_notice_email_text(
-        owner_name: str,
-        cafe_name: str,
-        reason_text: str,
-        losses: List[str],
-        support_email: str,
-        subscription_url: str,
-    ) -> str:
-        lines = [
-            "HASH FOR GAMERS | CAFE STATUS NOTICE",
-            "",
-            f"Hello {owner_name or 'Partner'},",
-            "",
-            f"Action required: cafe '{cafe_name}' may be marked inactive on Hash For Gamers.",
-            "",
-        ]
-        if reason_text:
-            lines.extend([
-                "Reason:",
-                reason_text,
-                "",
-            ])
-        lines.extend([
-            "Impact while inactive:",
-            *[f"- {item}" for item in losses],
-            "",
-            "To keep your cafe active, review your subscription and complete any outstanding document requirements.",
-            f"Manage your subscription: {subscription_url}",
-            "",
-            f"Support: {support_email}",
-            "",
-            "Regards,",
-            "The Hash For Gamers team",
-        ])
-        return "\n".join(lines)
-
-    @staticmethod
-    def _build_deactivation_notice_email_html(
-        owner_name: str,
-        cafe_name: str,
-        reason_text: str,
-        losses: List[str],
-        recipient_email: str,
-        support_email: str,
-        subscription_url: str,
-    ) -> str:
-        safe_owner = html.escape(owner_name or "Partner")
-        safe_cafe = html.escape(cafe_name or "Cafe")
-        safe_recipient = html.escape(recipient_email or "")
-        safe_support_email = html.escape(support_email or "support@hashforgamers.co.in")
-        safe_subscription_url = html.escape(subscription_url or "https://dashboard.hashforgamers.com/subscription")
-        reason_section = ""
-        if reason_text:
-            reason_section = (
-                "<div style='margin-top:12px;border:1px solid #7c2d12;background:#2b170a;border-radius:8px;padding:12px;'>"
-                "<div style='font-size:12px;letter-spacing:.04em;text-transform:uppercase;color:#f59e0b;font-weight:700;margin-bottom:6px;'>Reason</div>"
-                f"<div style='font-size:14px;line-height:1.6;color:#fcd34d;'>{html.escape(reason_text)}</div>"
-                "</div>"
-            )
-
-        losses_list = "".join(
-            f"<li style='margin:0 0 8px 0;'>{html.escape(item)}</li>"
-            for item in losses
-        )
-
-        return f"""
-<p style="margin:0 0 10px 0;color:#e5e7eb;">Hello <strong>{safe_owner}</strong>,</p>
-<p style="margin:0 0 12px 0;color:#cbd5e1;line-height:1.7;">
-  Action required: cafe <strong>{safe_cafe}</strong> may be marked inactive on Hash For Gamers.
-</p>
-<p style="margin:0 0 12px 0;color:#94a3b8;font-size:13px;">Sent to: {safe_recipient}</p>
-{reason_section}
-<div style="margin-top:12px;border:1px solid #1e2a44;border-radius:10px;background:#08142c;padding:14px;">
-  <div style="font-size:13px;font-weight:700;color:#22c55e;margin-bottom:8px;">Services affected while your cafe is inactive</div>
-  <ul style="padding-left:20px;margin:0;color:#e2e8f0;font-size:14px;line-height:1.6;">
-    {losses_list}
-  </ul>
-</div>
-<p style="margin:14px 0;color:#cbd5e1;line-height:1.7;">
-  To keep your cafe active, review your subscription and complete any outstanding document requirements.
-</p>
-<a href="{safe_subscription_url}" style="display:inline-block;background:#16a34a;color:#ffffff;text-decoration:none;padding:10px 16px;border-radius:8px;font-size:14px;font-weight:700;">
-  Renew Subscription
-</a>
-<p style="margin:14px 0 0 0;color:#94a3b8;font-size:13px;">
-  Need help? Contact <a href="mailto:{safe_support_email}" style="color:#60a5fa;text-decoration:none;">{safe_support_email}</a>
-</p>
-"""
 
     @staticmethod
     def get_deactivation_notice_summary(vendor_id: int) -> Dict[str, Any]:
