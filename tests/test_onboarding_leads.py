@@ -13,6 +13,7 @@ from flask import Flask
 from sqlalchemy import create_engine, text
 
 from controllers import onboarding_leads_controller as controller
+from services import lead_pipeline as pipeline
 from services import onboarding_leads as leads
 
 LEAD = str(uuid.uuid4())
@@ -85,14 +86,6 @@ def test_rejects_oversized_fields_and_clips_strings():
     assert len(values['contact_name']) == 120
 
 
-def test_list_filters():
-    filters, error = leads.parse_list_filters({'status': 'submitted', 'step': '3', 'date_from': '2026-11-01',
-                                               'search': 'pune', 'per_page': '500'})
-    assert error is None and filters['step'] == 3 and filters['per_page'] == 100
-    assert leads.parse_list_filters({'status': 'nope'})[1] == 'Invalid status'
-    assert leads.parse_list_filters({'date_to': '11/01/2026'})[1]
-
-
 # --- endpoints ------------------------------------------------------------------------------
 
 @pytest.fixture
@@ -105,9 +98,16 @@ def client(monkeypatch):
     monkeypatch.setattr(leads, 'upsert_lead', lambda values: saved.append(values) or values['status'])
     monkeypatch.setattr(controller.db, 'session', type('S', (), {'commit': lambda self: None,
                                                                 'rollback': lambda self: None})())
-    monkeypatch.setattr(leads, 'list_leads', lambda filters: {'leads': [], 'total': 0})
-    monkeypatch.setattr(leads, 'get_lead', lambda lead_id: None)
-    monkeypatch.setattr(leads, 'update_lead', lambda lead_id, data: (None, 'not_found'))
+    monkeypatch.setattr(pipeline, 'pipeline_ready', lambda *a, **k: True)
+    monkeypatch.setattr(pipeline, 'sync_conversions', lambda *a, **k: [])
+    monkeypatch.setattr(pipeline, 'list_leads', lambda filters: {'leads': [], 'total': 0})
+    monkeypatch.setattr(pipeline, 'get_lead', lambda lead_id: None)
+
+    def missing(*args, **kwargs):
+        raise pipeline.PipelineError('Lead not found', 404)
+    monkeypatch.setattr(pipeline, 'update_lead', missing)
+    monkeypatch.setattr(pipeline, 'add_activity', missing)
+    monkeypatch.setattr(pipeline, 'send_email', missing)
     client = app.test_client()
     client.saved = saved
     return client
@@ -135,6 +135,8 @@ def test_public_upsert_is_rate_limited(client, monkeypatch):
     ('get', '/api/admin/onboarding-leads'),
     ('get', '/api/admin/onboarding-leads/1'),
     ('patch', '/api/admin/onboarding-leads/1'),
+    ('post', '/api/admin/onboarding-leads/1/activities'),
+    ('post', '/api/admin/onboarding-leads/1/email'),
 ])
 def test_admin_endpoints_require_super_admin_key(client, method, path):
     assert getattr(client, method)(path, json={}).status_code == 401
@@ -153,6 +155,24 @@ def test_rate_limit_fails_open_without_redis(monkeypatch):
 
 # --- PostgreSQL ---------------------------------------------------------------------------
 
+SQL_DIR = Path(__file__).resolve().parents[1] / 'sql'
+
+
+def reset_tables(connection):
+    """Fresh leads tables plus minimal vendors/contact_info, built from the real migrations."""
+    connection.execute(text('DROP TABLE IF EXISTS onboarding_lead_activities, onboarding_leads'))
+    connection.execute(text('CREATE TABLE IF NOT EXISTS vendors (id SERIAL PRIMARY KEY)'))
+    connection.execute(text("ALTER TABLE vendors ADD COLUMN IF NOT EXISTS cafe_name VARCHAR(255), "
+                            "ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT (now() AT TIME ZONE 'UTC')"))
+    connection.execute(text('CREATE TABLE IF NOT EXISTS contact_info (id SERIAL PRIMARY KEY, email VARCHAR(255), phone VARCHAR(50), '
+                            'parent_id INTEGER, parent_type VARCHAR(50))'))
+    connection.execute(text('DELETE FROM contact_info'))
+    connection.execute(text('INSERT INTO vendors (id) VALUES (42) ON CONFLICT DO NOTHING'))
+    connection.execute(text((SQL_DIR / '20261129_onboarding_leads.sql').read_text()))
+    connection.execute(text((SQL_DIR / '20261204_lead_conversion.sql').read_text()))
+    connection.commit()
+
+
 @pytest.fixture
 def pg():
     url = os.getenv('ONBOARDING_LEADS_TEST_DATABASE_URL')
@@ -161,15 +181,10 @@ def pg():
     engine = create_engine(url)
     connection = engine.connect()
     # Disposable database: rebuild the tables for every test (update_lead commits).
-    connection.execute(text('DROP TABLE IF EXISTS onboarding_leads'))
-    connection.execute(text('CREATE TABLE IF NOT EXISTS vendors (id SERIAL PRIMARY KEY)'))
-    connection.execute(text('INSERT INTO vendors (id) VALUES (42) ON CONFLICT DO NOTHING'))
-    migration = Path(__file__).resolve().parents[1] / 'sql/20261129_onboarding_leads.sql'
-    connection.execute(text(migration.read_text()))
-    connection.commit()
+    reset_tables(connection)
     yield connection
     connection.rollback()
-    connection.execute(text('DROP TABLE IF EXISTS onboarding_leads'))
+    connection.execute(text('DROP TABLE IF EXISTS onboarding_lead_activities, onboarding_leads'))
     connection.commit()
     connection.close()
     engine.dispose()
@@ -210,36 +225,6 @@ def test_pg_unknown_vendor_id_is_ignored(pg):
     assert lead_row(pg)['vendor_id'] is None
 
 
-def test_pg_admin_status_kept_against_in_progress_autosave(pg):
-    save(pg)
-    lead_id = lead_row(pg)['id']
-    lead, error = leads.update_lead(lead_id, {'status': 'contacted', 'notes': 'Called, will finish tonight'}, session=pg)
-    assert error is None and lead['status'] == 'contacted' and lead['contacted_at']
-    assert save(pg) == 'contacted'
-    assert save(pg, status='submitted') == 'submitted'
-    assert leads.update_lead(lead_id, {'status': 'bogus'}, session=pg)[1] == 'Invalid status'
-    assert leads.update_lead(987654, {'notes': 'x'}, session=pg)[1] == 'not_found'
-
-
-def test_pg_list_filters_and_summary(pg):
-    save(pg)
-    other = str(uuid.uuid4())
-    leads.upsert_lead(leads.validate_upsert(body(lead_session_id=other, contact_name='Second', city='Mumbai',
-                                                 email='b@example.test', max_step_reached=3, last_step_index=3,
-                                                 status='submitted'))[0], session=pg)
-    everything = leads.list_leads(leads.parse_list_filters({})[0], session=pg)
-    assert everything['total'] >= 2
-    found = leads.list_leads(leads.parse_list_filters({'search': 'mumbai'})[0], session=pg)
-    assert [row['contact_name'] for row in found['leads']] == ['Second']
-    submitted = leads.list_leads(leads.parse_list_filters({'status': 'submitted', 'step': '3'})[0], session=pg)
-    assert submitted['total'] == 1
-    # The summary ignores status/step filters so the whole funnel is visible.
-    assert submitted['summary']['by_status'].get('in_progress', 0) >= 1
-    assert 'fields' not in everything['leads'][0]
-    detail = leads.get_lead(found['leads'][0]['id'], session=pg)
-    assert detail['fields'] == {'state': 'Maharashtra', 'email_verified': True}
-
-
 def test_pg_link_submitted_lead(pg):
     save(pg)
 
@@ -253,7 +238,13 @@ def test_pg_link_submitted_lead(pg):
                     return False
             return Ctx()
 
+    pipeline._ready_cache.update(ok=False, checked=0.0)
     assert leads.link_submitted_lead(LEAD, 42, engine=Engine()) is True
     row = lead_row(pg)
     assert row['status'] == 'submitted' and row['vendor_id'] == 42
+    # The form created a cafe, so the lead is converted in the pipeline, with a timeline entry.
+    assert row['stage'] == 'converted' and row['converted_vendor_id'] == 42 and row['converted_at']
+    activity = pg.execute(text('SELECT type, meta FROM onboarding_lead_activities WHERE lead_id = :i'),
+                          {'i': row['id']}).mappings().one()
+    assert activity['type'] == 'stage_change' and activity['meta']['match'] == 'form'
     assert leads.link_submitted_lead('not-a-uuid', 42, engine=Engine()) is False

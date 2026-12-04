@@ -3,8 +3,9 @@ import json
 
 from flask import Blueprint, current_app, jsonify, request
 
-from controllers.super_admin_controller import require_super_admin
+from controllers.super_admin_controller import current_admin, require_super_admin
 from db.extensions import db, redis_client
+from services import lead_pipeline as pipeline
 from services import onboarding_leads as leads
 
 onboarding_leads_bp = Blueprint('onboarding_leads', __name__)
@@ -56,19 +57,81 @@ def upsert_onboarding_lead():
     return jsonify(success=True, status=status), 200
 
 
+# --- super admin: conversion pipeline --------------------------------------------------------
+# Writes need the cafes.write permission (admin_auth.permission_for); reads and the email
+# preview are open to every signed-in team member.
+
+def _actor():
+    return pipeline.actor_from(current_admin(), request.headers.get('x-admin-user'))
+
+
+def _pipeline_guard():
+    if not pipeline.pipeline_ready():
+        return jsonify(success=False, code='migration_required', message=pipeline.NOT_READY_MESSAGE), 503
+    return None
+
+
+def _run(fn):
+    try:
+        return fn()
+    except pipeline.PipelineError as exc:
+        db.session.rollback()
+        return jsonify(success=False, message=str(exc)), exc.status
+
+
+def _sync_quietly():
+    try:
+        pipeline.sync_conversions()
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.warning('lead_conversion_sync_failed exception_type=%s', type(exc).__name__)
+
+
 @onboarding_leads_bp.route('/admin/onboarding-leads', methods=['GET'])
 @require_super_admin
 def list_onboarding_leads():
-    filters, error = leads.parse_list_filters(request.args)
+    blocked = _pipeline_guard()
+    if blocked:
+        return blocked
+    filters, error = pipeline.parse_filters(request.args, _actor()['email'])
     if error:
         return jsonify(success=False, message=error), 400
-    return jsonify(success=True, **leads.list_leads(filters)), 200
+    _sync_quietly()
+    return jsonify(success=True, **pipeline.list_leads(filters)), 200
+
+
+@onboarding_leads_bp.route('/admin/onboarding-leads/stats', methods=['GET'])
+@require_super_admin
+def onboarding_lead_stats():
+    blocked = _pipeline_guard()
+    if blocked:
+        return blocked
+    filters, error = pipeline.parse_filters(request.args, _actor()['email'])
+    if error:
+        return jsonify(success=False, message=error), 400
+    _sync_quietly()
+    return jsonify(success=True, **pipeline.stats(filters)), 200
+
+
+@onboarding_leads_bp.route('/admin/onboarding-leads/owners', methods=['GET'])
+@require_super_admin
+def onboarding_lead_owners():
+    return jsonify(success=True, owners=pipeline.list_owners(), me=_actor()), 200
+
+
+@onboarding_leads_bp.route('/admin/onboarding-leads/email-templates', methods=['GET'])
+@require_super_admin
+def onboarding_lead_email_templates():
+    return jsonify(success=True, templates=pipeline.list_email_templates()), 200
 
 
 @onboarding_leads_bp.route('/admin/onboarding-leads/<int:lead_id>', methods=['GET'])
 @require_super_admin
 def get_onboarding_lead(lead_id):
-    lead = leads.get_lead(lead_id)
+    blocked = _pipeline_guard()
+    if blocked:
+        return blocked
+    lead = pipeline.get_lead(lead_id)
     if not lead:
         return jsonify(success=False, message='Lead not found'), 404
     return jsonify(success=True, lead=lead), 200
@@ -77,9 +140,35 @@ def get_onboarding_lead(lead_id):
 @onboarding_leads_bp.route('/admin/onboarding-leads/<int:lead_id>', methods=['PATCH'])
 @require_super_admin
 def update_onboarding_lead(lead_id):
-    lead, error = leads.update_lead(lead_id, request.get_json(silent=True))
-    if error == 'not_found':
-        return jsonify(success=False, message='Lead not found'), 404
-    if error:
-        return jsonify(success=False, message=error), 400
-    return jsonify(success=True, lead=lead), 200
+    blocked = _pipeline_guard()
+    if blocked:
+        return blocked
+    data = request.get_json(silent=True)
+    return _run(lambda: (jsonify(success=True, lead=pipeline.update_lead(lead_id, data, _actor())), 200))
+
+
+@onboarding_leads_bp.route('/admin/onboarding-leads/<int:lead_id>/activities', methods=['POST'])
+@require_super_admin
+def add_onboarding_lead_activity(lead_id):
+    blocked = _pipeline_guard()
+    if blocked:
+        return blocked
+    data = request.get_json(silent=True)
+    return _run(lambda: (jsonify(success=True, lead=pipeline.add_activity(lead_id, data, _actor())), 201))
+
+
+@onboarding_leads_bp.route('/admin/onboarding-leads/<int:lead_id>/email/preview', methods=['POST'])
+@require_super_admin
+def preview_onboarding_lead_email(lead_id):
+    data = request.get_json(silent=True)
+    return _run(lambda: (jsonify(success=True, **pipeline.preview_email(lead_id, data, _actor())), 200))
+
+
+@onboarding_leads_bp.route('/admin/onboarding-leads/<int:lead_id>/email', methods=['POST'])
+@require_super_admin
+def send_onboarding_lead_email(lead_id):
+    blocked = _pipeline_guard()
+    if blocked:
+        return blocked
+    data = request.get_json(silent=True)
+    return _run(lambda: (jsonify(success=True, lead=pipeline.send_email(lead_id, data, _actor())), 200))
