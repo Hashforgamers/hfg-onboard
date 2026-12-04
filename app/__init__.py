@@ -20,6 +20,7 @@ from controllers.onboarding_leads_controller import onboarding_leads_bp
 from controllers.admin_analytics_controller import admin_analytics_bp
 from controllers.cafe_payouts_controller import cafe_payouts_bp
 from controllers.admin_console_controller import admin_console_bp
+from controllers.cafe_winback_controller import cafe_winback_bp
 
 
 def _is_insecure_secret(value: str, placeholders: set[str]) -> bool:
@@ -83,6 +84,7 @@ def create_app():
     app.register_blueprint(admin_analytics_bp, url_prefix='/api')
     app.register_blueprint(cafe_payouts_bp, url_prefix='/api')
     app.register_blueprint(admin_console_bp, url_prefix='/api')
+    app.register_blueprint(cafe_winback_bp, url_prefix='/api')
 
     # Configure logging
     debug_mode = os.getenv("DEBUG_MODE", "false").lower() == "true"
