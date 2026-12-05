@@ -252,8 +252,10 @@ def test_pg_stats(ready):
     assert kpis['median_days_to_convert'] is not None
     assert {s['stage']: s['count'] for s in data['by_stage']}['converted'] == 1
     steps = {s['step']: s for s in data['by_step']}
-    assert steps[0]['reached'] == 3 and steps[1]['reached'] == 2 and steps[3]['reached'] == 1
-    assert steps[0]['dropped'] == 1 and steps[3]['dropped'] == 0  # converted leads did not drop off
+    # Old 5-step leads: step 3 ("Amenities & documents") is read as step 2 of the 3-step form.
+    assert [s['label'] for s in data['by_step']] == list(pipeline.FORM_STEPS)
+    assert steps[0]['reached'] == 3 and steps[1]['reached'] == 2 and steps[2]['reached'] == 1
+    assert steps[0]['dropped'] == 1 and steps[2]['dropped'] == 0  # converted leads did not drop off
     sources = {s['source']: s for s in data['by_source']}
     assert sources['instagram']['total'] == 2 and sources['(direct)']['rate'] == 1.0
     assert data['by_owner'][0]['owner_email'] == ME['email'] and data['by_owner'][0]['converted'] == 1
@@ -314,3 +316,28 @@ def test_owners_without_admin_users_table():
         def rollback(self):
             Session.rolled_back = True
     assert pipeline.list_owners(session=Session()) == [] and Session.rolled_back
+
+
+def test_pg_old_and_new_form_steps_line_up(ready):
+    pg = ready
+    old = make_lead(pg, max_step_reached=3, last_step_index=3, total_steps=5)
+    new = make_lead(pg, max_step_reached=2, last_step_index=2, total_steps=4)
+    rows = {lead['id']: lead for lead in listing(pg)['leads']}
+    assert rows[old]['max_step_reached'] == 2 and rows[old]['total_steps'] == 4
+    assert rows[new]['max_step_reached'] == 2 and rows[new]['total_steps'] == 4
+    assert listing(pg, step='2')['total'] == 2
+    assert pipeline.get_lead(old, session=pg)['form_steps'] == list(pipeline.FORM_STEPS)
+
+
+def test_pg_old_lead_continuing_on_new_form_keeps_its_place(ready):
+    pg = ready
+    session_id = str(uuid.uuid4())
+    for steps, reached in ((5, 3), (4, 1)):
+        values, error = leads.validate_upsert(body(lead_session_id=session_id, max_step_reached=reached,
+                                                   last_step_index=reached, total_steps=steps), 'pytest')
+        assert error is None
+        leads.upsert_lead(values, session=pg)
+        pg.commit()
+    row = pg.execute(text('SELECT max_step_reached, total_steps FROM onboarding_leads WHERE lead_session_id = CAST(:l AS uuid)'),
+                     {'l': session_id}).mappings().one()
+    assert row['max_step_reached'] == 2 and row['total_steps'] == 4

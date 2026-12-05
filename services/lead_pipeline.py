@@ -45,7 +45,21 @@ SORTS = {
     'stage_age': 'COALESCE(l.stage_changed_at, l.created_at) ASC, l.id ASC',
 }
 DUE_FILTERS = ('overdue', 'today', 'due', 'upcoming', 'none')
-FORM_STEPS = ('Email OTP', 'Cafe identity', 'Inventory & hours', 'Amenities & documents', 'Submit')
+# The self-onboarding form (hash-self-onboarding) has 3 steps plus the success screen.
+# Leads saved by the older 5-step form (total_steps = 5, with a separate
+# "Amenities & documents" step at index 3) are mapped onto these steps when read.
+FORM_STEPS = ('Verify email', 'Find your cafe', 'Consoles & hours', 'Submit')
+LEGACY_TOTAL_STEPS = 5
+
+
+def _step_sql(col, alias='l'):
+    return (f"(CASE WHEN COALESCE({alias}.total_steps, {LEGACY_TOTAL_STEPS}) = {LEGACY_TOTAL_STEPS} "
+            f"AND {alias}.{col} >= 3 THEN {alias}.{col} - 1 ELSE {alias}.{col} END)")
+
+
+_MAX_STEP_SQL = _step_sql('max_step_reached')
+_TOTAL_STEPS_SQL = (f"(CASE WHEN COALESCE(l.total_steps, {LEGACY_TOTAL_STEPS}) = {LEGACY_TOTAL_STEPS} "
+                    f"THEN {LEGACY_TOTAL_STEPS - 1} ELSE l.total_steps END)")
 LEAD_TEMPLATE_PREFIX = 'lead.'
 MAX_PER_PAGE = 200
 TZ = 'Asia/Kolkata'
@@ -168,8 +182,9 @@ def _decorate(row):
     return lead
 
 
-_COLUMNS = """l.id, l.lead_session_id::text AS lead_session_id, l.contact_name, l.email, l.phone, l.cafe_name, l.city,
-    l.last_step_index, l.last_step_name, l.max_step_reached, l.total_steps, l.status,
+_COLUMNS = f"""l.id, l.lead_session_id::text AS lead_session_id, l.contact_name, l.email, l.phone, l.cafe_name, l.city,
+    {_step_sql('last_step_index')} AS last_step_index, l.last_step_name,
+    {_MAX_STEP_SQL} AS max_step_reached, {_TOTAL_STEPS_SQL} AS total_steps, l.status,
     l.utm_source, l.utm_medium, l.utm_campaign, l.referrer, l.vendor_id, l.contacted_at, l.submitted_at,
     l.created_at, l.updated_at, l.stage, l.lost_reason, l.owner_email, l.owner_name, l.next_follow_up_at,
     l.priority, l.converted_vendor_id, l.converted_at, l.stage_changed_at, l.last_activity_at,
@@ -245,7 +260,7 @@ def _where(filters, skip=()):
             clauses.append('l.stage = :stage')
             params['stage'] = filters['stage']
     if 'step' in filters:
-        clauses.append('l.max_step_reached = :step')
+        clauses.append(f'{_MAX_STEP_SQL} = :step')
         params['step'] = filters['step']
     if 'owner' in filters:
         if filters['owner'] == 'unassigned':
@@ -638,9 +653,9 @@ def stats(filters, session=None):
         f'SELECT l.stage, count(*) AS count FROM onboarding_leads l{where} GROUP BY l.stage'), params).mappings().all()}
 
     step_rows = session.execute(text(f"""
-        SELECT l.max_step_reached AS step, count(*) AS count,
+        SELECT {_MAX_STEP_SQL} AS step, count(*) AS count,
                count(*) FILTER (WHERE l.status = 'in_progress' AND l.stage <> 'converted') AS dropped
-        FROM onboarding_leads l{where} GROUP BY l.max_step_reached ORDER BY l.max_step_reached
+        FROM onboarding_leads l{where} GROUP BY 1 ORDER BY 1
     """), params).mappings().all()
     steps_total = max([len(FORM_STEPS)] + [int(r['step']) + 1 for r in step_rows])
     by_step = []
@@ -769,7 +784,8 @@ def _email_context(lead, actor, extra):
 
 def _email_lead(session, lead_id):
     row = session.execute(text(
-        'SELECT id, contact_name, email, cafe_name, city, max_step_reached, stage FROM onboarding_leads WHERE id = :id'
+        f'SELECT l.id, l.contact_name, l.email, l.cafe_name, l.city, {_MAX_STEP_SQL} AS max_step_reached, l.stage '
+        'FROM onboarding_leads l WHERE l.id = :id'
     ), {'id': lead_id}).mappings().first()
     if not row:
         raise PipelineError('Lead not found', 404)
