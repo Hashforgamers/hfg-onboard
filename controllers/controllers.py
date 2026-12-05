@@ -342,11 +342,19 @@ def _self_onboard_duplicate_reason(email, owner_phone=None):
 
 
 def _validate_self_onboard_payload(data):
+    # Signup asks only for what creating the cafe needs. Documents, registration and
+    # owner ID numbers may be left out and added later from the dashboard
+    # (My Account > Verified Documents / Business Details). Anything that is sent is still validated.
+    for key in ("owner_proof_details", "document_submitted"):
+        if data.get(key) is None:
+            data[key] = {}
+    if data.get("business_registration_details") is None:
+        data["business_registration_details"] = {}
     for key in ("contact_info", "physicalAddress", "business_registration_details", "owner_proof_details", "document_submitted"):
         if not isinstance(data.get(key), dict):
             return f"{key} must be an object."
-    if not all(data["document_submitted"].get(key) is True for key in ALLOWED_VENDOR_DOCUMENT_TYPES):
-        return "All required documents must be submitted."
+    if any(key not in ALLOWED_VENDOR_DOCUMENT_TYPES for key, value in data["document_submitted"].items() if value is True):
+        return "Unknown document type."
     owner_name = _normalize_whitespace(data.get("owner_name"))
     cafe_name = _normalize_whitespace(data.get("cafe_name"))
     contact_info = data.get("contact_info") or {}
@@ -378,14 +386,16 @@ def _validate_self_onboard_payload(data):
         return "City and state are required."
     if re.match(r"^[0-9]{6}$", pincode) is None:
         return "Pincode must be 6 digits."
-    if len(_normalize_whitespace(business_registration.get("registration_type"))) < 3:
+    registration_number = _normalize_whitespace(business_registration.get("registration_number"))
+    if registration_number and len(registration_number) < 3:
+        return "Business registration number is too short."
+    if registration_number and len(_normalize_whitespace(business_registration.get("registration_type"))) < 3:
         return "Business registration document type is required."
-    if len(_normalize_whitespace(business_registration.get("registration_number"))) < 3:
-        return "Business registration number is required."
-    if len(_normalize_whitespace(owner_proof.get("type"))) < 3:
+    owner_proof_number = _normalize_whitespace(owner_proof.get("number"))
+    if owner_proof_number and len(owner_proof_number) < 4:
+        return "Owner proof number is too short."
+    if owner_proof_number and len(_normalize_whitespace(owner_proof.get("type"))) < 3:
         return "Owner proof type is required."
-    if len(_normalize_whitespace(owner_proof.get("number"))) < 4:
-        return "Owner proof number is required."
 
     lat_raw = address.get("latitude")
     lng_raw = address.get("longitude")
@@ -1127,6 +1137,8 @@ def onboard_vendor():
     # Transform business_registration_details
     if 'business_registration_details' in data:
         reg_data = data['business_registration_details']
+        # The column is NOT NULL; an owner who skipped it at signup adds it later.
+        reg_data['registration_number'] = str(reg_data.get('registration_number') or '').strip()
         if 'registration_date' not in reg_data:
             reg_data['registration_date'] = dt.now().strftime('%Y-%m-%d')
 

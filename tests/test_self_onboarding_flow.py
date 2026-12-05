@@ -246,3 +246,42 @@ def test_real_app_large_request_json_and_cors(monkeypatch, tmp_path):
     })
     assert preflight.status_code == 200
     assert preflight.headers['Access-Control-Allow-Origin']
+
+
+def test_short_signup_without_documents_or_ids(app):
+    """The 3-step form sends no documents, registration or owner ID: the cafe is still created."""
+    data = payload()
+    data['business_registration_details'] = {'registration_number': '', 'registration_type': '', 'business_type': 'Gaming Cafe', 'tax_id': ''}
+    data['owner_proof_details'] = {'type': '', 'number': ''}
+    data['document_submitted'] = {key: False for key in routes.ALLOWED_VENDOR_DOCUMENT_TYPES}
+    form = {'json': json.dumps(data)}
+    response = app.test_client().post('/api/onboard', data=form, content_type='multipart/form-data')
+    assert response.status_code == 201, response.json
+    assert response.json['status'] == 'active'
+    assert response.json['documents_uploaded'] == 0
+    vendor = Vendor.query.one()
+    assert vendor.business_registration.registration_number == ''
+
+
+def test_short_signup_without_optional_objects(app):
+    data = payload()
+    for key in ('business_registration_details', 'owner_proof_details', 'document_submitted'):
+        data.pop(key)
+    response = app.test_client().post('/api/onboard', data={'json': json.dumps(data)}, content_type='multipart/form-data')
+    assert response.status_code == 201, response.json
+
+
+def test_marked_document_still_needs_its_file(app):
+    data = payload()
+    data['document_submitted'] = {'business_registration': True}
+    response = app.test_client().post('/api/onboard', data={'json': json.dumps(data)}, content_type='multipart/form-data')
+    assert response.status_code == 400
+    assert 'business_registration' in response.json['message']
+
+
+def test_partial_ids_are_still_validated(app):
+    data = payload()
+    data['owner_proof_details'] = {'type': 'Aadhaar', 'number': '12'}
+    response = submit(app, data)
+    assert response.status_code == 400
+    assert 'Owner proof number' in response.json['message']

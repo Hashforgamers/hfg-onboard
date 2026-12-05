@@ -189,7 +189,11 @@ ON CONFLICT (lead_session_id) DO UPDATE SET
         ELSE EXCLUDED.last_step_index END,
     last_step_name = CASE WHEN {_LOCKED} THEN onboarding_leads.last_step_name
         ELSE COALESCE(EXCLUDED.last_step_name, onboarding_leads.last_step_name) END,
-    max_step_reached = GREATEST(onboarding_leads.max_step_reached, EXCLUDED.max_step_reached),
+    -- A lead that started on the old 5-step form and continues on the 3-step form
+    -- has its old step mapped first (old step 3 "Amenities & documents" was removed).
+    max_step_reached = GREATEST(CASE WHEN onboarding_leads.total_steps = 5 AND EXCLUDED.total_steps <> 5
+            AND onboarding_leads.max_step_reached >= 3 THEN onboarding_leads.max_step_reached - 1
+            ELSE onboarding_leads.max_step_reached END, EXCLUDED.max_step_reached),
     total_steps = EXCLUDED.total_steps,
     -- Public saves only move a lead forward (never downgrade status).
     status = CASE WHEN {_STATUS_RANK_SQL.format(col='EXCLUDED.status')} > {_STATUS_RANK_SQL.format(col='onboarding_leads.status')}
