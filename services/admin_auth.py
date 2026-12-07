@@ -93,6 +93,8 @@ _SETTINGS_PREFIXES = (
 _MONEY_PREFIXES = ("/admin/payouts", "/admin/invoices", "/admin/settlements", "/admin/subscription-models")
 _MONEY_RE = re.compile(r"^/admin/vendors/\d+/subscriptions")
 _VENDOR_RE = re.compile(r"^/admin/vendors/\d+/?$")
+# Session delay strike rules (global and per-cafe) are settings; forgiving a strike is a cafe action.
+_DELAY_POLICY_RE = re.compile(r"^/admin/delay-strikes/(policy|cafes/\d+/policy)$")
 
 
 def permission_for(method: str, path: str) -> Optional[str]:
@@ -112,6 +114,8 @@ def permission_for(method: str, path: str) -> Optional[str]:
         return None
     if path.endswith("/preview") or path in ("/admin/whatsapp/validate",):
         return None
+    if _DELAY_POLICY_RE.match(path):
+        return "settings.write"
     if path.startswith(_SETTINGS_PREFIXES) or path == "/admin/email/test":
         return "settings.write"
     if path.startswith(_MONEY_PREFIXES) or _MONEY_RE.match(path):
