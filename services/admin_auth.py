@@ -84,7 +84,7 @@ def token_hash(token: str) -> str:
 _SETTINGS_PREFIXES = (
     "/admin/payouts/settings", "/admin/whatsapp/config",
     "/admin/email/settings", "/admin/email/templates", "/admin/notification-context",
-    "/admin/kiosk-releases", "/admin/newsletters/send",
+    "/admin/kiosk-releases", "/admin/tv-releases", "/admin/newsletters/send",
     "/admin/mail/",  # system email templates (controllers/email_admin_controller.py)
 )
 # Finance runs payouts, invoices (and the invoice profile printed on them), cafe
