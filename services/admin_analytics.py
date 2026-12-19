@@ -13,6 +13,7 @@ from datetime import date, timedelta
 from sqlalchemy import text
 
 from db.extensions import db
+from services.demo_mode import demo_vendor_ids, not_demo_sql
 
 PAGE_SIZE = 25
 MAX_PAGE_SIZE = 100
@@ -28,6 +29,11 @@ FAILED = ('cancelled', 'rejected', 'verification_failed')
 FIRST_BOOKING_TYPES = ('booking', 'direct', 'pay_at_cafe', 'extra', 'extra_controller')
 
 # Gamer channel of a transaction row aliased t with users u joined.
+# Public demo cafes (DEMO_VENDOR_IDS) never count in platform analytics.
+DEMO_T = not_demo_sql("t.vendor_id")
+_DEMO_IDS = ", ".join(str(i) for i in sorted(demo_vendor_ids()))
+DEMO_B = (f"NOT EXISTS (SELECT 1 FROM available_games demo_ag WHERE demo_ag.id = b.game_id "
+          f"AND demo_ag.vendor_id IN ({_DEMO_IDS}))") if _DEMO_IDS else "TRUE"
 CHANNEL_SQL = "COALESCE(u.platform, 'unknown')"
 CHANNEL_FILTER = f"(CAST(:channel AS text) IS NULL OR {CHANNEL_SQL} = CAST(:channel AS text))"
 
@@ -130,7 +136,7 @@ SELECT
   COUNT(DISTINCT t.vendor_id) AS active_cafes
 FROM transactions t
 LEFT JOIN users u ON u.id = t.user_id
-WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
 """
 
 _NEW_USERS_SQL = f"""
@@ -165,12 +171,12 @@ _MAU_SQL = {
     'transactions': f"""
         SELECT date_trunc('month', t.booked_date)::date AS month_start, COUNT(DISTINCT t.user_id) AS mau
         FROM transactions t LEFT JOIN users u ON u.id = t.user_id
-        WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+        WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
         GROUP BY 1""",
     'bookings': f"""
         SELECT date_trunc('month', b.created_at)::date AS month_start, COUNT(DISTINCT b.user_id) AS mau
         FROM bookings b LEFT JOIN users u ON u.id = b.user_id
-        WHERE b.created_at >= :start AND b.created_at < CAST(:end AS date) + 1 AND {CHANNEL_FILTER}
+        WHERE {DEMO_B} AND b.created_at >= :start AND b.created_at < CAST(:end AS date) + 1 AND {CHANNEL_FILTER}
         GROUP BY 1""",
     'wallet': f"""
         SELECT date_trunc('month', hwt."timestamp")::date AS month_start, COUNT(DISTINCT hwt.user_id) AS mau
@@ -191,7 +197,7 @@ SELECT date_trunc('month', t.booked_date)::date AS month_start,
   SUM(COALESCE(t.amount, 0)) AS revenue,
   COUNT(DISTINCT t.booking_id) AS bookings
 FROM transactions t LEFT JOIN users u ON u.id = t.user_id
-WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
 GROUP BY 1
 """
 
@@ -223,7 +229,7 @@ def report_top_cafes(session, p):
         FROM transactions t
         LEFT JOIN users u ON u.id = t.user_id
         JOIN vendors v ON v.id = t.vendor_id
-        WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+        WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
         GROUP BY v.id, v.cafe_name
         ORDER BY revenue DESC NULLS LAST
         LIMIT 10""", _base(p))}
@@ -238,7 +244,7 @@ def report_top_cities(session, p):
         FROM transactions t
         LEFT JOIN users u ON u.id = t.user_id
         LEFT JOIN monthly_credit_accounts mca ON mca.user_id = t.user_id AND mca.is_active = true
-        WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+        WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
         GROUP BY 1
         ORDER BY revenue DESC NULLS LAST
         LIMIT 10""", _base(p))}
@@ -253,7 +259,7 @@ WITH signups AS (
   SELECT DISTINCT t.user_id, date_trunc('month', t.booked_date)::date AS activity_month
   FROM transactions t
   JOIN signups s ON s.user_id = t.user_id
-  WHERE t.booked_date >= :start
+  WHERE {DEMO_T} AND t.booked_date >= :start
 )
 """
 
@@ -322,7 +328,7 @@ def report_daily_channel(session, p):
         FROM transactions t
         LEFT JOIN bookings b ON b.id = t.booking_id
         LEFT JOIN users u ON u.id = t.user_id
-        WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+        WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
         GROUP BY t.booked_date, {CHANNEL_SQL}
         ORDER BY t.booked_date DESC, channel""", _base(p))}
 
@@ -336,7 +342,7 @@ def report_revenue_split(session, p):
           COUNT(DISTINCT t.booking_id) AS bookings,
           COUNT(*) AS txns
         FROM transactions t LEFT JOIN users u ON u.id = t.user_id
-        WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+        WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
         GROUP BY 1 ORDER BY revenue_net DESC""", _base(p))}
 
 
@@ -348,7 +354,7 @@ def report_status_by_channel(session, p):
         LEFT JOIN users u ON u.id = b.user_id
         WHERE EXISTS (
           SELECT 1 FROM transactions t
-          WHERE t.booking_id = b.id AND t.booked_date BETWEEN :start AND :end
+          WHERE t.booking_id = b.id AND {DEMO_T} AND t.booked_date BETWEEN :start AND :end
         ) AND {CHANNEL_FILTER}
         GROUP BY 1, 2 ORDER BY channel, bookings DESC""", _base(p))}
 
@@ -362,7 +368,7 @@ def report_payment_mix(session, p):
           COUNT(DISTINCT t.booking_id) AS bookings,
           SUM(COALESCE(t.amount, 0)) AS amount
         FROM transactions t LEFT JOIN users u ON u.id = t.user_id
-        WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+        WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
         GROUP BY 1, 2, 3 ORDER BY amount DESC NULLS LAST""", _base(p))}
 
 
@@ -376,7 +382,7 @@ def report_pay_at_cafe(session, p):
         JOIN transactions t ON t.booking_id = b.id
         LEFT JOIN users u ON u.id = b.user_id
         WHERE b.status IN {_in(statuses)}
-          AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+          AND {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
         GROUP BY 1, 2 ORDER BY channel, rows DESC""", _base(p))}
 
 
@@ -390,7 +396,7 @@ def report_signup_conversion(session, p):
           SELECT t.user_id, MIN(t.booked_date) AS first_booked_date
           FROM transactions t
           JOIN new_users nu ON nu.user_id = t.user_id
-          WHERE t.booking_type IN {_in(FIRST_BOOKING_TYPES)}
+          WHERE {DEMO_T} AND t.booking_type IN {_in(FIRST_BOOKING_TYPES)}
           GROUP BY t.user_id
         )
         SELECT nu.signup_date, nu.channel,
@@ -438,7 +444,7 @@ def report_vendor_daily(session, p):
         FROM transactions t
         JOIN vendors v ON v.id = t.vendor_id
         LEFT JOIN users u ON u.id = t.user_id
-        WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+        WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
         GROUP BY t.booked_date, v.id, v.cafe_name, {CHANNEL_SQL}
         ORDER BY t.booked_date DESC, revenue DESC NULLS LAST, v.id"""
     return _paged(session, sql, None, p)
@@ -446,7 +452,7 @@ def report_vendor_daily(session, p):
 
 def report_vendor_adoption(session, p):
     """First date each cafe saw a dashboard booking vs an app booking (all time)."""
-    sql = """
+    sql = f"""
         WITH firsts AS (
           SELECT v.id AS vendor_id, v.cafe_name,
             MIN(t.booked_date) FILTER (WHERE u.platform = 'dashboard') AS first_dashboard_date,
@@ -454,6 +460,7 @@ def report_vendor_adoption(session, p):
           FROM transactions t
           JOIN vendors v ON v.id = t.vendor_id
           LEFT JOIN users u ON u.id = t.user_id
+          WHERE {DEMO_T}
           GROUP BY v.id, v.cafe_name
         )
         SELECT vendor_id, cafe_name, first_dashboard_date, first_app_date,
@@ -477,7 +484,7 @@ def report_settlement(session, p):
         FROM transactions t
         JOIN vendors v ON v.id = t.vendor_id
         LEFT JOIN users u ON u.id = t.user_id
-        WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+        WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
         GROUP BY v.id, v.cafe_name, {CHANNEL_SQL}, t.settlement_status
         ORDER BY revenue DESC NULLS LAST, v.cafe_name, channel, settlement_status"""
     return _paged(session, sql, None, p)
@@ -491,7 +498,7 @@ def report_extras(session, p):
           JOIN bookings b ON b.id = t.booking_id
           JOIN vendors v ON v.id = t.vendor_id
           LEFT JOIN users u ON u.id = b.user_id
-          WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+          WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
         ), extras AS (
           SELECT bes.booking_id, SUM(COALESCE(bes.total_price, 0)) AS extras_revenue, SUM(COALESCE(bes.quantity, 0)) AS extras_qty
           FROM booking_extra_services bes
@@ -526,11 +533,11 @@ def report_transactions(session, p):
         LEFT JOIN bookings b ON b.id = t.booking_id
         LEFT JOIN users u ON u.id = t.user_id
         LEFT JOIN vendors v ON v.id = t.vendor_id
-        WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
+        WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}
         ORDER BY t.booked_date DESC, t.booking_time DESC NULLS LAST, t.id DESC"""
     count_sql = f"""
         SELECT COUNT(*) FROM transactions t LEFT JOIN users u ON u.id = t.user_id
-        WHERE t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}"""
+        WHERE {DEMO_T} AND t.booked_date BETWEEN :start AND :end AND {CHANNEL_FILTER}"""
     return _paged(session, sql, count_sql if p['page'] == 1 else None, p)
 
 

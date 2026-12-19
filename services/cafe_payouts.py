@@ -24,6 +24,7 @@ from sqlalchemy import text
 from services import payout_secrets
 from services.razorpayx_client import RazorpayXClient, RazorpayXError
 from services.settlement_math import settle_row
+from services.demo_mode import not_demo_sql
 
 try:
     from zoneinfo import ZoneInfo
@@ -171,7 +172,7 @@ def _load_transactions(session, until_day: date, vendor_ids: Optional[Iterable[i
         _col(cols, "source_channel", "text"),
     ])
     params: Dict[str, Any] = {"until": until_day + timedelta(days=1)}
-    where = "t.vendor_id IS NOT NULL AND t.booking_date <= :until"
+    where = "t.vendor_id IS NOT NULL AND t.booking_date <= :until AND " + not_demo_sql("t.vendor_id")
     if vendor_ids is not None:
         ids = [int(v) for v in vendor_ids]
         if not ids:
@@ -230,9 +231,9 @@ def _load_links(session, vendor_ids: Optional[Iterable[int]] = None) -> Dict[int
 
 def _load_payouts(session, vendor_ids: Optional[Iterable[int]] = None, limit: Optional[int] = None) -> List[Dict[str, Any]]:
     params: Dict[str, Any] = {}
-    where = "1=1"
+    where = not_demo_sql("p.vendor_id")  # public demo cafes never get payouts
     if vendor_ids is not None:
-        where = "p.vendor_id = ANY(:vids)"
+        where += " AND p.vendor_id = ANY(:vids)"
         params["vids"] = [int(v) for v in vendor_ids]
     sql = f"""
         SELECT p.id, p.vendor_id, p.amount, p.transfer_mode, p.utr_number, p.payout_date, p.status, p.remarks,

@@ -22,6 +22,7 @@ from sqlalchemy import text
 
 from services import cafe_payouts as cp
 from services.cafe_payouts import PayoutError, r2, money
+from services.demo_mode import not_demo_sql
 
 INVOICE_LOCK = cp.LOCK_NAMESPACE - 1
 PAY_MODES = {"BANK", "UPI", "CASH"}
@@ -316,7 +317,7 @@ def get_invoice(invoice_id: int, session=None) -> Dict[str, Any]:
 def list_invoices(vendor_id: Optional[int] = None, status: Optional[str] = None, session=None) -> Dict[str, Any]:
     s = cp._session(session)
     cp.ensure_tables(s)
-    where, params = ["1=1"], {}
+    where, params = ["1=1", not_demo_sql("vendor_id")], {}
     if vendor_id:
         where.append("vendor_id = :v")
         params["v"] = int(vendor_id)

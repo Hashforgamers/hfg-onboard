@@ -32,6 +32,7 @@ from sqlalchemy import text
 
 from db.extensions import db
 from services.lead_pipeline import OUTCOMES, PipelineError, _END_OF_TODAY, _clip, _iso, _parse_dt, _row, TZ
+from services.demo_mode import not_demo_sql
 
 STAGES = ('identified', 'contacted', 'interested', 'reverifying', 'offer_sent', 'reactivated', 'not_interested')
 OPEN_STAGES = ('identified', 'contacted', 'interested', 'reverifying', 'offer_sent')
@@ -185,9 +186,9 @@ def _base_sql(session):
         ) ld
       ) d ON TRUE
       LEFT JOIN cafe_winbacks w ON w.vendor_id = v.id
-      WHERE w.vendor_id IS NOT NULL
+      WHERE {not_demo_sql("v.id")} AND (w.vendor_id IS NOT NULL
          OR {status} IN ('suspended', 'inactive')
-         OR ({status} = 'active' AND NOT {live})
+         OR ({status} = 'active' AND NOT {live}))
     ) x
   ) b"""
 
