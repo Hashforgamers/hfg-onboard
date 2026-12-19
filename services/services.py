@@ -10,6 +10,7 @@ from werkzeug.utils import secure_filename
 from flask import current_app, g
 from services.seo_ping import ping_vendors
 from models.vendor import Vendor
+from services.demo_mode import demo_vendor_ids, not_demo_sql
 from models.document import Document
 from models.contactInfo import ContactInfo
 from models.physicalAddress import PhysicalAddress
@@ -1012,6 +1013,8 @@ class VendorService:
                     PhysicalAddress.parent_type == 'vendor',
                     PhysicalAddress.is_active == True
                 )
+            ).filter(
+                Vendor.id.notin_(sorted(demo_vendor_ids()) or [-1])  # hide public demo cafes
             ).group_by(
                 Vendor.id, Vendor.cafe_name, Vendor.owner_name,
                 VendorStatus.status, Vendor.created_at, Vendor.updated_at,
@@ -1168,6 +1171,9 @@ class VendorService:
 
             if not include_inactive:
                 query = query.filter(func.lower(func.coalesce(latest_status.c.status, "pending_verification")) == "active")
+            # Public demo cafes never appear in the Hash app or its admin lists.
+            if demo_vendor_ids():
+                query = query.filter(Vendor.id.notin_(sorted(demo_vendor_ids())))
 
             results = query.group_by(
                 Vendor.id,
@@ -1461,6 +1467,7 @@ class VendorService:
 
         where = [
             "LOWER(COALESCE(ls.status, 'pending_verification')) = 'active'",
+            not_demo_sql("v.id"),  # public demo cafes stay out of app search
         ]
         params = {
             "limit": limit + 1,
