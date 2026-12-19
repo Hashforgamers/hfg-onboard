@@ -555,6 +555,9 @@ class SuperAdminService:
 
         if status:
             query = query.filter(func.lower(func.coalesce(latest_status.c.status, "")) == status.lower())
+        from services.demo_mode import demo_vendor_ids
+        if demo_vendor_ids():  # public demo cafes stay out of the admin console
+            query = query.filter(Vendor.id.notin_(sorted(demo_vendor_ids())))
 
         stage_key = (stage or "").strip().lower()
         if stage_key == "live":

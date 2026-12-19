@@ -5,6 +5,7 @@ load in small pieces instead of pulling every cafe at once.
 """
 import os
 import re
+from services.demo_mode import not_demo_sql
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -127,6 +128,7 @@ def summary(session=None) -> dict:
                COUNT(*) FILTER (WHERE v.created_at >= now() - interval '7 days') AS new_7d,
                COUNT(*) FILTER (WHERE ls.status = 'active' AND ls.updated_at >= date_trunc('month', now())) AS live_this_month
         FROM vendors v LEFT JOIN ls ON ls.vendor_id = v.id
+        WHERE {not_demo_sql("v.id")}
     """), {"onb": list(ONBOARDING_STATUSES)}).mappings().one()
     docs = s.execute(text(f"""
         SELECT COUNT(DISTINCT vendor_id) FILTER (WHERE COALESCE(lower(status), '') = ANY(:review)) AS cafes_to_review,
@@ -172,6 +174,7 @@ def recent_cafes(limit: int = 6, session=None) -> list:
                (SELECT COUNT(*) FROM documents d WHERE d.vendor_id = v.id) AS documents_total,
                (SELECT COUNT(*) FROM documents d WHERE d.vendor_id = v.id AND d.status = 'verified') AS documents_verified
         FROM vendors v LEFT JOIN ls ON ls.vendor_id = v.id
+        WHERE {not_demo_sql("v.id")}
         ORDER BY v.created_at DESC NULLS LAST, v.id DESC LIMIT :lim
     """), {"lim": max(1, min(limit, 20))}).mappings().all()
     return [_row(r) for r in rows]
@@ -220,7 +223,7 @@ def verification_queue(page=1, per_page=20, filter_by="needs_review", search="",
                    MAX(d.uploaded_at) AS last_upload,
                    (v.id = ANY(CAST(:parked AS integer[]))) AS winback_parked
             FROM vendors v JOIN ({LATEST_DOCUMENTS_SQL}) d ON d.vendor_id = v.id LEFT JOIN ls ON ls.vendor_id = v.id
-            WHERE TRUE {search_sql}
+            WHERE {not_demo_sql("v.id")} {search_sql}
             GROUP BY v.id, v.cafe_name, v.display_name, v.owner_name, v.created_at, ls.status
             HAVING {having}
         )
