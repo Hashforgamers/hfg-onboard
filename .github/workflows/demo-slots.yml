@@ -1,0 +1,45 @@
+name: Demo cafes rolling slots
+
+# 00:05 IST = 18:35 UTC, right after the day turns. For each demo cafe it deletes
+# slot rows before today and after today + 2, then rebuilds today .. today + 2 at
+# full capacity from the cafe's schedule. Off until the repository variable
+# DEMO_CLEANUP_ENABLED is "true"; needs the secret DEMO_CLEANUP_DATABASE_URI.
+# Without DEMO_CLEANUP_APPLY = "true" it only reports. See docs/PUBLIC_DEMO.md.
+on:
+  schedule:
+    - cron: "35 18 * * *"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Write the changes (otherwise dry run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  slots:
+    if: ${{ vars.DEMO_CLEANUP_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    environment: prod
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -r requirements.txt
+      - name: Refresh demo slots
+        env:
+          DATABASE_URI: ${{ secrets.DEMO_CLEANUP_DATABASE_URI }}
+          DEMO_VENDOR_IDS: ${{ vars.DEMO_VENDOR_IDS || '41,98' }}
+          DEMO_CLEANUP_ENABLED: ${{ vars.DEMO_CLEANUP_ENABLED }}
+          APPLY: ${{ (github.event_name == 'schedule' && vars.DEMO_CLEANUP_APPLY == 'true') || inputs.apply == true }}
+        run: |
+          if [ "$APPLY" = "true" ]; then
+            python scripts/demo_slots.py --apply
+          else
+            python scripts/demo_slots.py
+          fi
