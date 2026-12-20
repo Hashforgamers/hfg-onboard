@@ -16,8 +16,10 @@ What is deleted, for one cafe:
     monthly credit and time wallets (those accounts stay, with their balance set to 0)
 
 What is never touched: Hash payouts and fee invoices, the cafe's activity audit, the
-admin audit log, Hash wallet and coin history, pass purchases. A kept row that points
-at a deleted row loses that link (set to NULL) when the column allows it.
+admin audit log, Hash wallet and coin history. Pass purchases and passes stay unless
+the database ties them to a deleted transaction with a NOT NULL foreign key: then they go
+too (a purchase receipt can't outlive its transaction). A kept row that points at a
+deleted row otherwise loses that link (set to NULL) when the column allows it.
 
 Safety: one database transaction, a per-cafe advisory lock, counts that must match the
 preview the admin confirmed, the cafe's name typed to confirm, and a copy of every
@@ -70,6 +72,16 @@ KEEP_TABLES = frozenset({
     "pass_purchases", "user_passes", "cafe_passes", "pass_types",
     "monthly_credit_accounts", "time_wallet_accounts",
     "users", "vendors", "slots", "available_games", "consoles", "access_booking_codes",
+})
+# Hash's own records. If one of these must point at a row being deleted (a NOT NULL
+# foreign key), the clear stops instead of deleting it. Any other kept table in that
+# position (for example pass_purchases -> transactions) loses those rows with it.
+PROTECTED_TABLES = frozenset({
+    "admin_audit_log", "admin_data_resets", "admin_data_reset_rows", "cafe_activity_audit",
+    "payout_transactions", "cafe_payout_items", "cafe_payout_details",
+    "cafe_fee_invoices", "cafe_fee_invoice_items",
+    "hash_wallet_transactions", "hash_coin_transactions", "user_hash_coins", "hash_wallets",
+    "users", "vendors",
 })
 LINK_COLUMNS = {"booking_id": "_reset_bookings", "transaction_id": "_reset_transactions"}
 # Trigger functions that only exist to stop history being edited.
@@ -265,7 +277,7 @@ def _build_plan(s, vendor_id: int, include_wallets: bool) -> _Plan:
                         plan.nullify[(child, column)] = pred
                         changed = True
                     continue
-                if child in KEEP_TABLES:
+                if child in PROTECTED_TABLES:
                     raise ResetError(
                         f"{child}.{column} must point at {parent} and those rows are kept, so this cafe can't be cleared "
                         "automatically. Ask engineering to look at it.", 409)

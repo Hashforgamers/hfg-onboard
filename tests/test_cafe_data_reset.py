@@ -79,7 +79,9 @@ CREATE TABLE time_wallet_ledgers (id serial PRIMARY KEY, account_id integer NOT 
 
 CREATE TABLE payout_transactions (id serial PRIMARY KEY, vendor_id integer, status varchar(20));
 CREATE TABLE cafe_payout_items (transaction_id integer PRIMARY KEY, payout_transaction_id integer REFERENCES payout_transactions(id), vendor_id integer, amount numeric);
-CREATE TABLE pass_purchases (id serial PRIMARY KEY, user_id integer, transaction_id integer NOT NULL);
+CREATE TABLE user_passes (id serial PRIMARY KEY, user_id integer);
+CREATE TABLE pass_purchases (id serial PRIMARY KEY, user_id integer, user_pass_id integer REFERENCES user_passes(id),
+  transaction_id integer NOT NULL REFERENCES transactions(id));
 CREATE TABLE voucher_redemption_logs (id serial PRIMARY KEY, user_id integer, booking_id integer REFERENCES bookings(id));
 """
 
@@ -120,7 +122,8 @@ INSERT INTO time_wallet_accounts (vendor_id, user_id, balance_minutes, balance_a
 INSERT INTO time_wallet_ledgers (account_id, booking_id, transaction_id, minutes) VALUES (1, 2, 12, 60);
 INSERT INTO payout_transactions (vendor_id, status) VALUES (7, 'SUCCESS');
 INSERT INTO cafe_payout_items VALUES (12, 1, 7, 150);
-INSERT INTO pass_purchases (user_id, transaction_id) VALUES (1, 13);
+INSERT INTO user_passes (user_id) VALUES (1), (1);
+INSERT INTO pass_purchases (user_id, user_pass_id, transaction_id) VALUES (1, 1, 13), (1, 2, 20);
 INSERT INTO voucher_redemption_logs (user_id, booking_id) VALUES (1, 1);
 """
 
@@ -163,7 +166,8 @@ def test_preview_counts_without_changing_anything(s):
     assert tables["bookings"] == 3 and tables["transactions"] == 3 and tables["vendor_7_dashboard"] == 2
     assert tables["cafe_wallet_ledger"] == 1 and tables["kiosk_session_credit_ledger"] == 1
     assert tables["cafe_staff_shifts"] == 1  # the open shift stays
-    assert "pass_purchases" not in tables and "cafe_payout_items" not in tables and "cafe_activity_audit" not in tables
+    assert tables["pass_purchases"] == 1  # its NOT NULL key to a deleted transaction takes it along
+    assert "user_passes" not in tables and "cafe_payout_items" not in tables and "cafe_activity_audit" not in tables
     assert any("payout" in w for w in p["warnings"]) and any("running right now" in w for w in p["warnings"])
     assert count(s, "SELECT COUNT(*) FROM bookings") == 4 and count(s, "SELECT COUNT(*) FROM transactions") == 4
 
@@ -191,7 +195,8 @@ def test_clears_one_cafe_and_keeps_everything_else(s):
         assert count(s, f"SELECT COUNT(*) FROM {table}") == n, table
     # setup and Hash records stay
     assert count(s, "SELECT COUNT(*) FROM cafe_staff_shifts WHERE vendor_id = 7") == 1
-    assert count(s, "SELECT COUNT(*) FROM cafe_payout_items") == 1 and count(s, "SELECT COUNT(*) FROM pass_purchases") == 1
+    assert count(s, "SELECT COUNT(*) FROM cafe_payout_items") == 1
+    assert count(s, "SELECT transaction_id FROM pass_purchases") == 20 and count(s, "SELECT COUNT(*) FROM user_passes") == 2
     assert count(s, "SELECT outstanding_amount FROM monthly_credit_accounts WHERE vendor_id = 7") == 0
     assert count(s, "SELECT credit_limit FROM monthly_credit_accounts WHERE vendor_id = 7") == 1000
     assert count(s, "SELECT outstanding_amount FROM monthly_credit_accounts WHERE vendor_id = 8") == 100
@@ -241,6 +246,15 @@ def test_wrong_name_or_changed_data_deletes_nothing(s):
     assert count(s, "SELECT COUNT(*) FROM bookings") == 4 and count(s, "SELECT COUNT(*) FROM admin_data_resets") == 0
     with pytest.raises(ResetError):
         cafe_data_reset.run(7, OWNER, {"confirm": "Vortex Arena"}, session=s)
+
+
+def test_stops_when_a_hash_record_must_point_at_a_deleted_row(s):
+    s.execute(text("CREATE TABLE cafe_fee_invoice_items (id serial PRIMARY KEY, transaction_id integer NOT NULL REFERENCES transactions(id))"))
+    s.execute(text("INSERT INTO cafe_fee_invoice_items (transaction_id) VALUES (11)"))
+    s.commit()
+    with pytest.raises(ResetError) as err:
+        cafe_data_reset.preview(7, session=s)
+    assert err.value.status == 409 and "cafe_fee_invoice_items" in str(err.value)
 
 
 def test_unknown_cafe(s):
