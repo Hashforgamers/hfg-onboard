@@ -10,15 +10,16 @@ from flask import Blueprint, current_app, jsonify, request
 
 from controllers.super_admin_controller import _client_ip, current_admin, require_super_admin
 from db.extensions import db
-from services import admin_auth, admin_console
+from services import admin_auth, admin_console, cafe_data_reset
 from services.admin_auth import AdminAuthError
+from services.cafe_data_reset import ResetError
 
 admin_console_bp = Blueprint("admin_console", __name__)
 
 
 def _fail(exc: Exception):
     db.session.rollback()
-    if isinstance(exc, AdminAuthError):
+    if isinstance(exc, (AdminAuthError, ResetError)):
         return jsonify({"success": False, "message": str(exc)}), exc.status
     if isinstance(exc, (ValueError, TypeError)):
         return jsonify({"success": False, "message": "Check the values you entered and try again."}), 400
@@ -181,6 +182,57 @@ def verification_queue():
 def vendor_timeline(vendor_id):
     try:
         return jsonify({"success": True, "timeline": admin_console.vendor_timeline(vendor_id)}), 200
+    except Exception as exc:
+        return _fail(exc)
+
+
+# --- clear a cafe's bookings and transactions ------------------------------------------
+
+def _flag(value, default=True):
+    if value is None:
+        return default
+    return str(value).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _can_clear_data():
+    """Clearing data, and reading its backups (gamer names and amounts), needs a signed-in
+    Owner or Admin: never the API key alone."""
+    user = _member()
+    if not admin_auth.can(user["role"], "cafes.delete"):
+        raise AdminAuthError(f"Your role ({user['role_label']}) can't clear cafe data. Ask an owner or admin.", 403)
+    return user
+
+
+@admin_console_bp.route("/admin/vendors/<int:vendor_id>/data-reset", methods=["GET", "POST"])
+@require_super_admin
+def vendor_data_reset(vendor_id):
+    try:
+        if request.method == "GET":
+            return jsonify({"success": True, "preview": cafe_data_reset.preview(
+                vendor_id, _flag(request.args.get("include_wallets")))}), 200
+        actor = _can_clear_data()
+        result = cafe_data_reset.run(vendor_id, actor, _body())
+        current_app.logger.warning("cafe %s data cleared by %s: %s", vendor_id, actor.get("email"), result.get("deleted"))
+        return jsonify({"success": True, "result": result}), 200
+    except Exception as exc:
+        return _fail(exc)
+
+
+@admin_console_bp.route("/admin/vendors/<int:vendor_id>/data-resets", methods=["GET"])
+@require_super_admin
+def vendor_data_resets(vendor_id):
+    try:
+        return jsonify({"success": True, "resets": cafe_data_reset.list_resets(vendor_id)}), 200
+    except Exception as exc:
+        return _fail(exc)
+
+
+@admin_console_bp.route("/admin/vendors/<int:vendor_id>/data-resets/<int:reset_id>/backup", methods=["GET"])
+@require_super_admin
+def vendor_data_reset_backup(vendor_id, reset_id):
+    try:
+        _can_clear_data()
+        return jsonify({"success": True, "backup": cafe_data_reset.backup(vendor_id, reset_id)}), 200
     except Exception as exc:
         return _fail(exc)
 

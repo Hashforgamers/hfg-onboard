@@ -93,6 +93,8 @@ _SETTINGS_PREFIXES = (
 _MONEY_PREFIXES = ("/admin/payouts", "/admin/invoices", "/admin/settlements", "/admin/subscription-models")
 _MONEY_RE = re.compile(r"^/admin/vendors/\d+/subscriptions")
 _VENDOR_RE = re.compile(r"^/admin/vendors/\d+/?$")
+# Clearing a cafe's bookings and transactions is as final as deboarding it.
+_DATA_RESET_RE = re.compile(r"^/admin/vendors/\d+/data-reset/?$")
 # Session delay strike rules (global and per-cafe) are settings; forgiving a strike is a cafe action.
 _DELAY_POLICY_RE = re.compile(r"^/admin/delay-strikes/(policy|cafes/\d+/policy)$")
 
@@ -121,6 +123,8 @@ def permission_for(method: str, path: str) -> Optional[str]:
     if path.startswith(_MONEY_PREFIXES) or _MONEY_RE.match(path):
         return "money.write"
     if method == "DELETE" and _VENDOR_RE.match(path):
+        return "cafes.delete"
+    if _DATA_RESET_RE.match(path):
         return "cafes.delete"
     return "cafes.write"
 
