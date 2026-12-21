@@ -896,13 +896,36 @@ def activate_kiosk_release(release_id):
 def latest_kiosk_release():
     from sqlalchemy import text
     try:
+        from services.kiosk_releases import kiosk_download_url
         row=db.session.execute(text('SELECT version,download_url,notes FROM kiosk_releases WHERE active=TRUE')).mappings().first()
-        response=jsonify(success=bool(row),data=dict(row) if row else None)
+        # `data` is what the dashboards read. The kiosk app's "Update kiosk app"
+        # command reads version and download_url at the top level instead.
+        kiosk=dict(version=row['version'],notes=row['notes'],download_url=kiosk_download_url(row['version'],row['download_url'])) if row else {}
+        response=jsonify(success=bool(row),data=dict(row) if row else None,**kiosk)
         response.headers['Cache-Control']='no-store'
         return response,200 if row else 404
     except Exception:
         db.session.rollback()
         return jsonify(success=False,message='Kiosk releases are unavailable.'),503
+
+
+@super_admin_bp.route('/kiosk/releases/<version>/installer', methods=['GET'])
+def kiosk_release_installer(version):
+    """Sends a kiosk PC on to the active release's installer file (used for Drive uploads)."""
+    from sqlalchemy import text
+    from flask import redirect
+    from services.kiosk_releases import direct_download_url
+    try:
+        row=db.session.execute(text('SELECT version,download_url FROM kiosk_releases WHERE active=TRUE')).mappings().first()
+    except Exception:
+        db.session.rollback()
+        return jsonify(success=False,message='Kiosk releases are unavailable.'),503
+    target=direct_download_url(row['download_url']) if row and row['version']==version else ''
+    if not target:
+        return jsonify(success=False,message='This kiosk version is not the active release.'),404
+    response=redirect(target,302)
+    response.headers['Cache-Control']='no-store'
+    return response
 
 
 @super_admin_bp.route('/admin/notification-context', methods=['GET','PUT'])
