@@ -86,3 +86,36 @@ def test_drive_resource_key_is_preserved():
 @pytest.mark.parametrize('link',['https://drive.google.com/drive/folders/abc','https://drive.google.com.evil.test/file/d/abc/view','https://drive.google.com/file/d/abc/view?token=secret'])
 def test_rejects_invalid_drive_links(link):
     with pytest.raises(ValueError):validate({'version':'1.2.1','download_url':link})
+
+
+def _helpers():
+    import os
+    from urllib.parse import quote
+    tree=ast.parse(source.read_text())
+    nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ('kiosk_download_url','direct_download_url')]
+    for n in nodes:
+        n.args.defaults=[ast.Constant('https://hfg-onboard.onrender.com')] if n.name=='kiosk_download_url' else n.args.defaults
+    found={'re':re,'urlsplit':urlsplit,'parse_qs':parse_qs,'urlencode':urlencode,'quote':quote,'os':os}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=nodes,type_ignores=[])),str(source),"exec"),found)
+    return found['kiosk_download_url'],found['direct_download_url']
+
+
+def test_kiosk_gets_github_asset_as_is():
+    kiosk,_=_helpers()
+    assert kiosk('1.2.31+40',ASSET)==ASSET
+
+
+def test_kiosk_gets_drive_installer_through_onboard():
+    kiosk,_=_helpers()
+    assert kiosk('1.2.31+40','https://drive.google.com/file/d/abc_123-Z/view')=='https://hfg-onboard.onrender.com/api/kiosk/releases/1.2.31%2B40/installer'
+
+
+def test_kiosk_gets_nothing_without_installer():
+    kiosk,_=_helpers()
+    assert kiosk('1.2.31','')==''
+
+
+def test_drive_link_becomes_direct_download():
+    _,direct=_helpers()
+    assert direct('https://drive.google.com/file/d/abc_123-Z/view?resourcekey=0-KEY')=='https://drive.usercontent.google.com/download?id=abc_123-Z&export=download&confirm=t&resourcekey=0-KEY'
+    assert direct(ASSET)==ASSET
