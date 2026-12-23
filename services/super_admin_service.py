@@ -964,6 +964,34 @@ class SuperAdminService:
         return mapped
 
     @staticmethod
+    def _live_autopay_map(vendor_ids: List[int]) -> Dict[int, Any]:
+        """The Razorpay autopay that will debit each cafe next (table owned by hfg-dashboard-service)."""
+        if not vendor_ids or not SuperAdminService._has_table("subscription_mandates"):
+            return {}
+        sql = text(
+            """
+            SELECT DISTINCT ON (vendor_id) vendor_id, COALESCE(charge_at, start_at) AS charge_at, amount_paise
+            FROM subscription_mandates
+            WHERE vendor_id IN :vendor_ids AND status IN ('authenticated', 'active', 'pending')
+            ORDER BY vendor_id, created_at DESC
+            """
+        ).bindparams(bindparam("vendor_ids", expanding=True))
+        return {int(row["vendor_id"]): row for row in db.session.execute(sql, {"vendor_ids": vendor_ids}).mappings()}
+
+    @staticmethod
+    def _next_charge(row, autopay, now_utc) -> Optional[Dict[str, Any]]:
+        """When the cafe pays next. period_end is not it: with autopay on it includes a retry grace."""
+        if not SuperAdminService._subscription_is_effective(
+            str(row["status"] or ""), row["current_period_start"], row["current_period_end"], now_utc
+        ):
+            return None
+        paid_through = row["paid_through"] or SuperAdminService._as_utc_datetime(row["current_period_end"])
+        if autopay:
+            return {"mode": "autopay", "date": autopay["charge_at"] or paid_through, "amount_paise": int(autopay["amount_paise"])}
+        amount = int(row["recurring_paise"]) if row["recurring_paise"] else int(round(float(row["unit_amount"] or 0) * 100))
+        return {"mode": "manual" if amount else "free", "date": paid_through, "amount_paise": amount}
+
+    @staticmethod
     def list_subscriptions(page=1, per_page=20, status=None, search=None):
         if not SuperAdminService._has_table("subscriptions"):
             return {
@@ -1016,7 +1044,9 @@ class SuperAdminService:
                    s.unit_amount,
                    s.currency,
                    s.external_ref,
-                   s.created_at
+                   s.created_at,
+                   to_jsonb(s)->'commercial_terms'->>'paid_through' AS paid_through,
+                   to_jsonb(s)->'commercial_terms'->>'recurring_paise' AS recurring_paise
             """
             + base_sql
             + " ORDER BY s.created_at DESC, s.id DESC LIMIT :limit OFFSET :offset"
@@ -1024,6 +1054,7 @@ class SuperAdminService:
         params.update({"limit": per_page, "offset": (page - 1) * per_page})
 
         rows = db.session.execute(list_sql, params).mappings().all()
+        autopay = SuperAdminService._live_autopay_map([int(row["vendor_id"]) for row in rows])
         items = []
         now_utc = datetime.now(timezone.utc)
         for row in rows:
@@ -1056,6 +1087,7 @@ class SuperAdminService:
                     "currency": row["currency"],
                     "external_ref": row["external_ref"],
                     "created_at": row["created_at"],
+                    "next_charge": SuperAdminService._next_charge(row, autopay.get(int(row["vendor_id"])), now_utc),
                 }
             )
 
