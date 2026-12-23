@@ -44,3 +44,10 @@ member session; the console proxy sends both.
 `GET /api/admin/vendors?lite=1` skips the two dashboard-service calls per cafe and the PIN, password and
 notice lookups. It also accepts `stage` (onboarding, onboarded, paused, rejected, documents) and `sort`
 (newest, oldest, name, updated). Without `lite` the response is unchanged.
+
+## Unlink cafe devices
+
+Cafe → Devices lists the kiosk PCs and PS TVs linked to a cafe and unlinks the selected ones or all of them, so
+the cafe can link them again. `GET /api/admin/vendors/<id>/devices` and `POST .../devices/unlink` (body
+`{"console_ids": [..]}` or `{"all": true}`) forward to hfg-dashboard-service, which must be deployed first. No
+migration. Needs cafes.write (owner, admin, operations). A device with a running session is skipped.
