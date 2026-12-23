@@ -33,7 +33,7 @@ Run `sql/20261204_lead_conversion.sql` (after `20261129_onboarding_leads.sql`). 
 503 `migration_required`; the public autosave keeps working.
 
 `status` still describes the form (in_progress / submitted). The sales pipeline is `stage`:
-new → contacted → qualified → demo_scheduled → onboarding → converted, or lost (a reason is
+new → contacted → qualified → demo_scheduled → onboarding → converted → paid, or lost (a reason is
 required). Code: `services/lead_pipeline.py`.
 
 - `GET /api/admin/onboarding-leads` — query `stage` (one stage or `open`), `owner` (`me`, `unassigned` or an email), `due` (`overdue`, `today`, `due` = overdue + today, `upcoming`, `none`), `priority`, `source` (utm_source or `(direct)`), `step`, `date_from`/`date_to`, `search` (name/email/phone digits/cafe/city), `sort` (`recent`, `created`, `follow_up`, `stage_age`), `page`, `per_page` (≤200). Returns `leads` (with `score` 0–100, `temperature`, `converted_cafe_name`), `total`, `pages`, `stage_counts` (ignores the stage filter) and `due_counts` (ignores the due filter).
@@ -49,6 +49,22 @@ Automatic conversion: when `/api/onboard` creates a cafe from a lead (`link_subm
 and, at most once a minute when the console loads leads, for any lead whose email or phone
 matches a cafe created after the lead (`sync_conversions`). A lead moved back out of
 converted by hand stays where it was put.
+
+### First plan paid
+
+`converted` means the cafe exists on Hash. `paid` means it made its first real plan payment.
+Run `sql/20261223_paid_stage.sql` after deploying hfg-onboard and vendor-Onboard (it also adds
+the win-back stage `paid`). Until then the board works as before and the column stays empty.
+
+`sync_paid` moves a lead with a cafe to `paid` by itself (at most once a minute, when the
+console loads). Only money Razorpay captured counts, see `services/plan_payments.py`: free
+plans, ₹1 trial offers and plans a team member set in super admin do not. For a cafe that paid
+offline the team moves the lead by hand; `paid_source` is `online` or `manual`. A lead moved
+back out of `paid` after a real payment stays where it was put.
+
+Leads with a cafe carry `usage`: `bookings_7d`, `last_used_on` and `team_plan_amount` (price of
+a running plan set by the team). Every "converted" number includes paid leads; `kpis` adds
+`paid`, `paid_this_month`, `paid_last_month` and `paid_rate` (paid / converted).
 
 Writes need the `cafes.write` permission (Owner, Admin, Operations); every role can read.
 Lead email templates (`lead.finish_setup`, `lead.missed_call`, `lead.demo_invite`,

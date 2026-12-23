@@ -2,12 +2,13 @@
 
 A lead comes from the cafe self-onboarding form (services/onboarding_leads.py). The Hash
 team works it through stages (new -> contacted -> qualified -> demo_scheduled ->
-onboarding -> converted, or lost), assigns an owner, sets follow-up reminders and logs
+onboarding -> converted -> paid, or lost), assigns an owner, sets follow-up reminders and logs
 every call, WhatsApp, email and note as an activity.
 
 A lead is converted automatically when the form submission creates a cafe
 (``link_submitted_lead``) or when a cafe created after the lead uses the same email or
-phone (``sync_conversions``).
+phone (``sync_conversions``). Converted means the cafe exists on Hash; it moves on to paid
+by itself once the cafe's first real plan payment is captured (``sync_paid``).
 
 SQL notes: production uses psycopg 3, which sends one server-side parameter per name, so
 a name is never reused with different types and ambiguous parameters are CAST.
@@ -23,12 +24,14 @@ from flask import current_app, has_app_context
 from sqlalchemy import text
 
 from db.extensions import db
+from services import plan_payments
 
-STAGES = ('new', 'contacted', 'qualified', 'demo_scheduled', 'onboarding', 'converted', 'lost')
+STAGES = ('new', 'contacted', 'qualified', 'demo_scheduled', 'onboarding', 'converted', 'paid', 'lost')
+WON_STAGES = ('converted', 'paid')  # a paid cafe is still a conversion in every number
 OPEN_STAGES = ('new', 'contacted', 'qualified', 'demo_scheduled', 'onboarding')
 STAGE_LABELS = {
     'new': 'New', 'contacted': 'Contacted', 'qualified': 'Qualified', 'demo_scheduled': 'Demo scheduled',
-    'onboarding': 'Onboarding', 'converted': 'Converted', 'lost': 'Lost',
+    'onboarding': 'Onboarding', 'converted': 'Converted', 'paid': 'First plan paid', 'lost': 'Lost',
 }
 PRIORITIES = ('low', 'normal', 'high')
 MANUAL_ACTIVITY_TYPES = ('note', 'call', 'whatsapp', 'email', 'reminder')
@@ -66,6 +69,7 @@ TZ = 'Asia/Kolkata'
 
 # End of today in India, as timestamptz (follow-ups are "due today" until IST midnight).
 _END_OF_TODAY = f"((date_trunc('day', now() AT TIME ZONE '{TZ}') + interval '1 day') AT TIME ZONE '{TZ}')"
+_WON_SQL = "l.stage IN ('converted','paid')"
 _OPEN_SQL = "l.stage IN ('new','contacted','qualified','demo_scheduled','onboarding')"
 
 _EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
@@ -103,6 +107,7 @@ def pipeline_ready(session=None, force=False):
     return bool(found)
 
 
+PAID_NOT_READY_MESSAGE = 'The paid stage needs a database update first. Run sql/20261223_paid_stage.sql on Neon, then retry.'
 NOT_READY_MESSAGE = 'The leads pipeline tables are missing. Run sql/20261204_lead_conversion.sql on Neon, then retry.'
 
 
@@ -182,6 +187,7 @@ def _decorate(row):
     return lead
 
 
+# paid_* are read through to_jsonb so the board keeps working until sql/20261223_paid_stage.sql has run.
 _COLUMNS = f"""l.id, l.lead_session_id::text AS lead_session_id, l.contact_name, l.email, l.phone, l.cafe_name, l.city,
     {_step_sql('last_step_index')} AS last_step_index, l.last_step_name,
     {_MAX_STEP_SQL} AS max_step_reached, {_TOTAL_STEPS_SQL} AS total_steps, l.status,
@@ -189,8 +195,27 @@ _COLUMNS = f"""l.id, l.lead_session_id::text AS lead_session_id, l.contact_name,
     l.created_at, l.updated_at, l.stage, l.lost_reason, l.owner_email, l.owner_name, l.next_follow_up_at,
     l.priority, l.converted_vendor_id, l.converted_at, l.stage_changed_at, l.last_activity_at,
     COALESCE((l.fields->>'email_verified')::boolean, false) AS email_verified,
-    cv.cafe_name AS converted_cafe_name"""
+    cv.cafe_name AS converted_cafe_name,
+    (to_jsonb(l)->>'paid_at')::timestamptz AS paid_at, (to_jsonb(l)->>'paid_amount')::float AS paid_amount,
+    to_jsonb(l)->>'paid_source' AS paid_source"""
 _FROM = 'onboarding_leads l LEFT JOIN vendors cv ON cv.id = l.converted_vendor_id'
+
+
+def _add_signals(leads, session):
+    """Usage and plan hints for leads that already have a cafe. Best effort."""
+    won = [lead for lead in leads if lead.get('stage') in WON_STAGES and lead.get('converted_vendor_id')]
+    if not won:
+        return leads
+    try:
+        found = plan_payments.signals(session, [lead['converted_vendor_id'] for lead in won])
+    except Exception as exc:
+        session.rollback()
+        if has_app_context():
+            current_app.logger.warning('lead_signals_failed exception_type=%s', type(exc).__name__)
+        return leads
+    for lead in won:
+        lead['usage'] = found.get(lead['converted_vendor_id'])
+    return leads
 
 
 # --- list --------------------------------------------------------------------------------
@@ -332,7 +357,7 @@ def list_leads(filters, session=None):
         FROM onboarding_leads l{due_where}{joiner}{_OPEN_SQL}
     """), due_params).mappings().one()
     return {
-        'leads': [_decorate(row) for row in rows],
+        'leads': _add_signals([_decorate(row) for row in rows], session),
         'total': total,
         'page': filters['page'],
         'per_page': filters['per_page'],
@@ -360,7 +385,7 @@ def get_lead(lead_id, session=None):
     ), {'id': lead_id}).mappings().first()
     if not row:
         return None
-    lead = _decorate(row)
+    lead = _add_signals([_decorate(row)], session)[0]
     lead['activities'] = _activities(lead_id, session)
     lead['form_steps'] = list(FORM_STEPS)
     return lead
@@ -387,13 +412,21 @@ def _vendor_exists(session, vendor_id):
     return bool(session.execute(text('SELECT 1 FROM vendors WHERE id = :vendor_id'), {'vendor_id': vendor_id}).scalar())
 
 
-def _stage_sets(new_stage, sets, params):
+def _stage_sets(new_stage, sets, params, old_stage=None):
     sets.append('stage = :stage')
     sets.append('stage_changed_at = now()')
     params['stage'] = new_stage
-    if new_stage in ('converted', 'lost'):
+    if new_stage in ('converted', 'paid', 'lost'):
         sets.append('next_follow_up_at = NULL')
-    if new_stage == 'converted':
+    if new_stage == 'paid':
+        sets.append("paid_source = CASE WHEN paid_at IS NULL THEN 'manual' ELSE paid_source END")
+        sets.append('paid_at = COALESCE(paid_at, now())')
+    elif old_stage == 'paid':
+        # Undoing a manual mark forgets it, so a real payment can still move the lead later.
+        # A real payment is remembered, so the automatic sync does not flip the lead back.
+        sets.append("paid_at = CASE WHEN paid_source = 'online' THEN paid_at END")
+        sets.append("paid_source = CASE WHEN paid_source = 'online' THEN paid_source END")
+    if new_stage in WON_STAGES:
         sets.append('converted_at = COALESCE(converted_at, now())')
     # converted_at is kept when a lead is moved back out of converted, so the automatic
     # sync (which only looks at never-converted leads) does not flip it back.
@@ -417,7 +450,9 @@ def update_lead(lead_id, data, actor, session=None):
         lost_reason = _clip(data.get('lost_reason'), 200)
         if stage == 'lost' and not lost_reason:
             raise PipelineError('Give a reason when marking a lead lost')
-        if stage == 'converted' and data.get('vendor_id') not in (None, ''):
+        if stage == 'paid' and not plan_payments.paid_columns_ready(session, 'onboarding_leads'):
+            raise PipelineError(PAID_NOT_READY_MESSAGE, 409)
+        if stage in WON_STAGES and data.get('vendor_id') not in (None, ''):
             try:
                 vendor_id = int(data['vendor_id'])
             except (TypeError, ValueError):
@@ -427,7 +462,7 @@ def update_lead(lead_id, data, actor, session=None):
             sets.append('converted_vendor_id = :converted_vendor_id')
             params['converted_vendor_id'] = vendor_id
         if stage != current['stage'] or (stage == 'lost' and lost_reason):
-            _stage_sets(stage, sets, params)
+            _stage_sets(stage, sets, params, current['stage'])
             if stage == 'lost':
                 sets.append('lost_reason = :lost_reason')
                 params['lost_reason'] = lost_reason
@@ -532,6 +567,7 @@ def _apply_activity(session, lead_id, current, kind, body, outcome, actor, follo
 # --- conversions -------------------------------------------------------------------------
 
 _sync_cache = {'at': 0.0}
+_paid_sync_cache = {'at': 0.0}
 
 
 def sync_conversions(session=None, force=False):
@@ -546,7 +582,7 @@ def sync_conversions(session=None, force=False):
         WITH linked AS (
             SELECT l.id AS lead_id, l.vendor_id, l.stage AS old_stage, 'form' AS how
             FROM onboarding_leads l JOIN vendors v ON v.id = l.vendor_id
-            WHERE l.stage <> 'converted' AND l.converted_at IS NULL
+            WHERE l.stage NOT IN ('converted', 'paid') AND l.converted_at IS NULL
         ), matched AS (
             SELECT DISTINCT ON (l.id) l.id AS lead_id, v.id AS vendor_id, l.stage AS old_stage,
                    CASE WHEN l.email <> '' AND lower(c.email) = l.email THEN 'email' ELSE 'phone' END AS how
@@ -557,7 +593,7 @@ def sync_conversions(session=None, force=False):
                     AND right(regexp_replace(COALESCE(c.phone, ''), '\\D', '', 'g'), 10)
                         = right(regexp_replace(l.phone, '\\D', '', 'g'), 10)))
             JOIN vendors v ON v.id = c.parent_id
-            WHERE l.stage <> 'converted' AND l.converted_at IS NULL AND l.vendor_id IS NULL
+            WHERE l.stage NOT IN ('converted', 'paid') AND l.converted_at IS NULL AND l.vendor_id IS NULL
               AND v.created_at >= (l.created_at AT TIME ZONE 'UTC') - interval '1 day'
             ORDER BY l.id, v.created_at
         ), todo AS (
@@ -583,12 +619,53 @@ def sync_conversions(session=None, force=False):
     return [r['id'] for r in rows]
 
 
+def sync_paid(session=None, force=False):
+    """Move leads whose cafe has made its first real plan payment to paid. Runs at
+    most once a minute per process unless forced. A lead moved back out of paid by hand stays put. Returns the lead ids."""
+    if not force and time.monotonic() - _paid_sync_cache['at'] < 60:
+        return []
+    _paid_sync_cache['at'] = time.monotonic()
+    session = session or db.session
+    payments = plan_payments.payments_sql(session)
+    if not payments or not plan_payments.paid_columns_ready(session, 'onboarding_leads'):
+        return []
+    rows = session.execute(text(f"""
+        WITH first_payment AS (
+            SELECT DISTINCT ON (p.vendor_id) p.vendor_id, p.paid_at, p.amount
+            FROM {payments} p ORDER BY p.vendor_id, p.paid_at
+        ), target AS (
+            SELECT l.id, l.stage AS old_stage, f.vendor_id, f.paid_at, f.amount
+            FROM onboarding_leads l JOIN first_payment f ON f.vendor_id = COALESCE(l.converted_vendor_id, l.vendor_id)
+            WHERE l.stage <> 'paid' AND l.paid_at IS NULL FOR UPDATE OF l
+        )
+        UPDATE onboarding_leads l SET
+            stage = 'paid', paid_at = t.paid_at, paid_amount = t.amount, paid_source = 'online',
+            converted_vendor_id = COALESCE(l.converted_vendor_id, t.vendor_id),
+            converted_at = COALESCE(l.converted_at, t.paid_at),
+            stage_changed_at = now(), next_follow_up_at = NULL, lost_reason = NULL
+        FROM target t WHERE l.id = t.id
+        RETURNING l.id, t.vendor_id, t.old_stage, t.amount
+    """)).mappings().all()
+    for r in rows:
+        _log(session, r['id'], 'stage_change', None, '', None,
+             {'from': r['old_stage'], 'to': 'paid', 'auto': True, 'vendor_id': r['vendor_id'], 'amount': float(r['amount'])})
+    # A lead the team marked paid by hand gets the real amount once an online payment shows up.
+    session.execute(text(f"""
+        UPDATE onboarding_leads l SET paid_at = f.paid_at, paid_amount = f.amount, paid_source = 'online'
+        FROM (SELECT DISTINCT ON (p.vendor_id) p.vendor_id, p.paid_at, p.amount
+              FROM {payments} p ORDER BY p.vendor_id, p.paid_at) f
+        WHERE f.vendor_id = COALESCE(l.converted_vendor_id, l.vendor_id) AND l.stage = 'paid' AND l.paid_source = 'manual'
+    """))
+    session.commit()
+    return [r['id'] for r in rows]
+
+
 def convert_linked_lead(conn, lead_session_id, vendor_id):
     """Called inside link_submitted_lead's transaction once the form created cafe ``vendor_id``."""
     row = conn.execute(text("""
         WITH target AS (
             SELECT id, stage AS old_stage FROM onboarding_leads
-            WHERE lead_session_id = CAST(:lead AS uuid) AND stage <> 'converted' FOR UPDATE
+            WHERE lead_session_id = CAST(:lead AS uuid) AND stage NOT IN ('converted', 'paid') FOR UPDATE
         )
         UPDATE onboarding_leads l SET
             stage = 'converted',
@@ -619,13 +696,15 @@ def stats(filters, session=None):
         SELECT
           count(*) AS total,
           count(*) FILTER (WHERE {_OPEN_SQL}) AS open,
-          count(*) FILTER (WHERE l.stage = 'converted') AS converted,
+          count(*) FILTER (WHERE {_WON_SQL}) AS converted,
+          count(*) FILTER (WHERE l.stage = 'paid') AS paid,
           count(*) FILTER (WHERE l.stage = 'lost') AS lost,
           count(*) FILTER (WHERE {_OPEN_SQL} AND COALESCE(l.owner_email, '') = '') AS unassigned,
           percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (l.converted_at - l.created_at)) / 86400.0)
-            FILTER (WHERE l.stage = 'converted' AND l.converted_at IS NOT NULL) AS median_days_to_convert
+            FILTER (WHERE {_WON_SQL} AND l.converted_at IS NOT NULL) AS median_days_to_convert
         FROM onboarding_leads l{where}
     """), params).mappings().one())
+    paid_at = "(to_jsonb(l)->>'paid_at')::timestamptz"
     calendar_where, calendar_params = _where({k: v for k, v in filters.items() if k in ('owner', 'source')})
     calendar = dict(session.execute(text(f"""
         SELECT
@@ -633,11 +712,16 @@ def stats(filters, session=None):
           count(*) FILTER (WHERE l.created_at >= now() - interval '14 days' AND l.created_at < now() - interval '7 days') AS new_last_week,
           count(*) FILTER (WHERE {_OPEN_SQL} AND l.next_follow_up_at < {_END_OF_TODAY}) AS follow_ups_due,
           count(*) FILTER (WHERE {_OPEN_SQL} AND l.next_follow_up_at < now()) AS overdue,
-          count(*) FILTER (WHERE l.stage = 'converted'
+          count(*) FILTER (WHERE {_WON_SQL}
                            AND l.converted_at >= (date_trunc('month', now() AT TIME ZONE '{TZ}') AT TIME ZONE '{TZ}')) AS converted_this_month,
-          count(*) FILTER (WHERE l.stage = 'converted'
+          count(*) FILTER (WHERE {_WON_SQL}
                            AND l.converted_at >= ((date_trunc('month', now() AT TIME ZONE '{TZ}') - interval '1 month') AT TIME ZONE '{TZ}')
-                           AND l.converted_at < (date_trunc('month', now() AT TIME ZONE '{TZ}') AT TIME ZONE '{TZ}')) AS converted_last_month
+                           AND l.converted_at < (date_trunc('month', now() AT TIME ZONE '{TZ}') AT TIME ZONE '{TZ}')) AS converted_last_month,
+          count(*) FILTER (WHERE l.stage = 'paid'
+                           AND {paid_at} >= (date_trunc('month', now() AT TIME ZONE '{TZ}') AT TIME ZONE '{TZ}')) AS paid_this_month,
+          count(*) FILTER (WHERE l.stage = 'paid'
+                           AND {paid_at} >= ((date_trunc('month', now() AT TIME ZONE '{TZ}') - interval '1 month') AT TIME ZONE '{TZ}')
+                           AND {paid_at} < (date_trunc('month', now() AT TIME ZONE '{TZ}') AT TIME ZONE '{TZ}')) AS paid_last_month
         FROM onboarding_leads l{calendar_where}
     """), calendar_params).mappings().one())
 
@@ -647,6 +731,7 @@ def stats(filters, session=None):
     out_kpis = {key: int(value or 0) for key, value in kpis.items() if key != 'median_days_to_convert'}
     out_kpis.update({key: int(value or 0) for key, value in calendar.items()})
     out_kpis['conversion_rate'] = round(converted / total, 4) if total else 0.0
+    out_kpis['paid_rate'] = round(out_kpis['paid'] / converted, 4) if converted else 0.0  # converted cafes that paid
     out_kpis['median_days_to_convert'] = round(float(median), 1) if median is not None else None
 
     by_stage = {r['stage']: int(r['count']) for r in session.execute(text(
@@ -654,7 +739,7 @@ def stats(filters, session=None):
 
     step_rows = session.execute(text(f"""
         SELECT {_MAX_STEP_SQL} AS step, count(*) AS count,
-               count(*) FILTER (WHERE l.status = 'in_progress' AND l.stage <> 'converted') AS dropped
+               count(*) FILTER (WHERE l.status = 'in_progress' AND NOT {_WON_SQL}) AS dropped
         FROM onboarding_leads l{where} GROUP BY 1 ORDER BY 1
     """), params).mappings().all()
     steps_total = max([len(FORM_STEPS)] + [int(r['step']) + 1 for r in step_rows])
@@ -666,21 +751,23 @@ def stats(filters, session=None):
                         'reached': reached, 'dropped': dropped})
 
     by_source = [{
-        'source': r['source'], 'total': int(r['total']), 'converted': int(r['converted']),
+        'source': r['source'], 'total': int(r['total']), 'converted': int(r['converted']), 'paid': int(r['paid']),
         'rate': round(int(r['converted']) / int(r['total']), 4) if int(r['total']) else 0.0,
     } for r in session.execute(text(f"""
         SELECT COALESCE(NULLIF(l.utm_source, ''), '(direct)') AS source, count(*) AS total,
-               count(*) FILTER (WHERE l.stage = 'converted') AS converted
+               count(*) FILTER (WHERE {_WON_SQL}) AS converted,
+               count(*) FILTER (WHERE l.stage = 'paid') AS paid
         FROM onboarding_leads l{where} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 12
     """), params).mappings().all()]
 
     by_owner = [{
         'owner_email': r['owner_email'], 'owner_name': r['owner_name'],
-        'open': int(r['open']), 'converted': int(r['converted']), 'due': int(r['due']),
+        'open': int(r['open']), 'converted': int(r['converted']), 'paid': int(r['paid']), 'due': int(r['due']),
     } for r in session.execute(text(f"""
         SELECT l.owner_email, max(l.owner_name) AS owner_name,
                count(*) FILTER (WHERE {_OPEN_SQL}) AS open,
-               count(*) FILTER (WHERE l.stage = 'converted') AS converted,
+               count(*) FILTER (WHERE {_WON_SQL}) AS converted,
+               count(*) FILTER (WHERE l.stage = 'paid') AS paid,
                count(*) FILTER (WHERE {_OPEN_SQL} AND l.next_follow_up_at < {_END_OF_TODAY}) AS due
         FROM onboarding_leads l{where}{joiner}COALESCE(l.owner_email, '') <> ''
         GROUP BY l.owner_email ORDER BY 3 DESC, 4 DESC LIMIT 20
@@ -695,7 +782,7 @@ def stats(filters, session=None):
         SELECT w.week::date AS week,
                (SELECT count(*) FROM onboarding_leads l{where}{joiner}
                     (l.created_at AT TIME ZONE '{TZ}') >= w.week AND (l.created_at AT TIME ZONE '{TZ}') < w.week + interval '1 week') AS new,
-               (SELECT count(*) FROM onboarding_leads l{where}{joiner}l.stage = 'converted' AND
+               (SELECT count(*) FROM onboarding_leads l{where}{joiner}{_WON_SQL} AND
                     (l.converted_at AT TIME ZONE '{TZ}') >= w.week AND (l.converted_at AT TIME ZONE '{TZ}') < w.week + interval '1 week') AS converted
         FROM weeks w ORDER BY w.week
     """), params).mappings().all()]

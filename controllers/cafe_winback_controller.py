@@ -3,6 +3,8 @@
 Writes need the cafes.write permission (admin_auth.permission_for); reads and email
 previews are open to every signed-in team member.
 """
+import threading
+
 from flask import Blueprint, current_app, jsonify, request
 
 from controllers.super_admin_controller import current_admin, require_super_admin
@@ -11,6 +13,9 @@ from services import cafe_winback as winback
 from services import lead_pipeline as pipeline
 
 cafe_winback_bp = Blueprint('cafe_winback', __name__)
+# The console asks for the list and the numbers at the same time: the second request waits for
+# the first one's sync, so both show cafes that have just moved.
+_sync_lock = threading.Lock()
 
 
 def _actor():
@@ -36,7 +41,9 @@ def _run(fn):
 
 def _sync_quietly():
     try:
-        winback.sync_reactivations()
+        with _sync_lock:
+            winback.sync_reactivations()
+            winback.sync_paid()
     except Exception as exc:
         db.session.rollback()
         current_app.logger.warning('winback_sync_failed exception_type=%s', type(exc).__name__)

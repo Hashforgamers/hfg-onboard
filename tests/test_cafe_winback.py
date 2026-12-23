@@ -112,7 +112,7 @@ CREATE TABLE physical_address (id SERIAL PRIMARY KEY, "addressLine2" VARCHAR(255
   parent_id INTEGER, parent_type VARCHAR(50));
 CREATE TABLE vendor_statuses (id SERIAL PRIMARY KEY, vendor_id INTEGER, status VARCHAR(40), updated_at TIMESTAMP);
 CREATE TABLE packages (id SERIAL PRIMARY KEY, code VARCHAR(40), name VARCHAR(80));
-CREATE TABLE subscriptions (id SERIAL PRIMARY KEY, vendor_id INTEGER, package_id INTEGER, status VARCHAR(20), unit_amount NUMERIC,
+CREATE TABLE subscriptions (id SERIAL PRIMARY KEY, vendor_id INTEGER, package_id INTEGER, status VARCHAR(20), unit_amount NUMERIC, external_ref VARCHAR(64),
   current_period_start TIMESTAMPTZ, current_period_end TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now());
 CREATE TABLE documents (id SERIAL PRIMARY KEY, vendor_id INTEGER REFERENCES vendors(id), document_type VARCHAR(100),
   document_url VARCHAR(500) DEFAULT 'x', status VARCHAR(20) DEFAULT 'unverified', uploaded_at TIMESTAMP DEFAULT now());
@@ -316,3 +316,82 @@ def test_pg_parked_cafes_wait_for_interest(pg):
     parked = set(winback.parked_vendor_ids(pg))
     assert parked == {old_lost, contacted}
     assert fresh not in parked and interested not in parked and live not in parked
+
+
+# --- paid again ---------------------------------------------------------------------------------
+
+def pay(pg, vid, amount, ref, days_ago=0):
+    pg.execute(text("UPDATE subscriptions SET status = 'expired' WHERE vendor_id = :v"), {'v': vid})
+    pg.execute(text("""INSERT INTO subscriptions (vendor_id, package_id, status, unit_amount, external_ref, current_period_start, current_period_end, created_at)
+                       VALUES (:v, 1, 'active', :a, :r, now() - make_interval(days => :d), now() + interval '30 days', now() - make_interval(days => :d))"""),
+               {'v': vid, 'a': amount, 'r': ref, 'd': days_ago})
+    pg.commit()
+
+
+def sync(pg):
+    return winback.sync_reactivations(session=pg, force=True), winback.sync_paid(session=pg, force=True)
+
+
+@pytest.fixture
+def paid_pg(pg):
+    pg.execute(text("CREATE TABLE IF NOT EXISTS onboarding_leads (id INTEGER, stage VARCHAR(20))"))
+    pg.commit()
+    pg.exec_driver_sql((SQL_DIR / '20261223_paid_stage.sql').read_text())
+    pg.commit()
+    yield pg
+    pg.rollback()
+    pg.execute(text('DROP TABLE onboarding_leads'))
+    pg.commit()
+
+
+def test_pg_paid_again_needs_a_new_payment(paid_pg):
+    pg = paid_pg
+    vid = cafe(pg, 'Vasai')
+    pay(pg, vid, 299, 'pay_old', days_ago=90)
+    pg.execute(text("UPDATE subscriptions SET current_period_end = now() - interval '60 days'"))
+    pg.commit()
+    winback.update_cafe(vid, {'stage': 'offer_sent'}, ME, session=pg)
+    assert sync(pg) == ([], [])
+
+    pay(pg, vid, 499, 'super_admin_dashboard')  # offer claimed: running plan, no money collected
+    assert sync(pg) == ([vid], [])
+    got = winback.get_cafe(vid, session=pg)
+    assert got['stage'] == 'reactivated' and got['usage']['team_plan_amount'] == 499
+
+    pay(pg, vid, 1499, 'pay_new')
+    assert sync(pg) == ([], [vid]) and sync(pg) == ([], [])
+    got = winback.get_cafe(vid, session=pg)
+    assert got['stage'] == 'paid' and got['paid_amount'] == 1499 and got['paid_source'] == 'online' and got['reactivated_at']
+    k = winback.stats({}, session=pg)['kpis']
+    assert k['paid'] == 1 and k['reactivated'] == 1 and k['paid_this_month'] == 1 and k['paid_rate'] == 1.0
+
+    # Left again and is being worked again: the old payment does not count twice.
+    pg.execute(text("UPDATE subscriptions SET current_period_end = now() - interval '1 day'"))
+    pg.commit()
+    assert winback.get_cafe(vid, session=pg)['hidden_again']
+    got = winback.update_cafe(vid, {'stage': 'contacted'}, ME, session=pg)
+    assert got['paid_at'] is None and got['paid_amount'] is None
+    pay(pg, vid, 0, 'super_admin_dashboard')
+    assert sync(pg) == ([vid], [])
+    pay(pg, vid, 1499, 'sub_auto')
+    assert sync(pg) == ([], [vid])
+
+
+def test_pg_paid_again_by_hand(paid_pg):
+    pg = paid_pg
+    vid = cafe(pg, 'Vasai', plan=('active', 999, 10))
+    got = winback.update_cafe(vid, {'stage': 'paid'}, ME, session=pg)
+    assert got['stage'] == 'paid' and got['paid_source'] == 'manual' and got['reactivated_at']
+    winback.add_activity(vid, {'type': 'call', 'outcome': 'connected'}, ME, session=pg)
+    assert sync(pg) == ([], []) and winback.get_cafe(vid, session=pg)['stage'] == 'paid'
+    assert winback.update_cafe(vid, {'stage': 'reactivated'}, ME, session=pg)['paid_at'] is None
+
+
+def test_pg_board_works_before_the_paid_migration(pg):
+    vid = cafe(pg, 'Vasai', plan=('active', 999, 10))
+    assert winback.update_cafe(vid, {'stage': 'reactivated'}, ME, session=pg)['paid_at'] is None
+    assert winback.update_cafe(vid, {'stage': 'contacted'}, ME, session=pg)['stage'] == 'contacted'
+    assert winback.sync_paid(session=pg, force=True) == [] and winback.stats({}, session=pg)['kpis']['paid'] == 0
+    with pytest.raises(pipeline.PipelineError, match='20261223_paid_stage'):
+        winback.update_cafe(vid, {'stage': 'paid'}, ME, session=pg)
+    pg.rollback()
