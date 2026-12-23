@@ -5,6 +5,7 @@ import html
 import hashlib
 import secrets
 import re
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Optional, Dict, List
 
@@ -346,7 +347,8 @@ class SuperAdminService:
                    current_period_end,
                    created_at,
                    paid_through,
-                   recurring_paise
+                   recurring_paise,
+                   terms
             FROM (
                 SELECT s.vendor_id,
                        s.status,
@@ -361,6 +363,7 @@ class SuperAdminService:
                        s.created_at,
                        to_jsonb(s)->'commercial_terms'->>'paid_through' AS paid_through,
                        to_jsonb(s)->'commercial_terms'->>'recurring_paise' AS recurring_paise,
+                       to_jsonb(s)->'commercial_terms' AS terms,
                        ROW_NUMBER() OVER (
                          PARTITION BY s.vendor_id
                          ORDER BY s.created_at DESC, s.id DESC
@@ -376,6 +379,7 @@ class SuperAdminService:
         now_utc = datetime.now(timezone.utc)
         rows = db.session.execute(sql, {"vendor_ids": vendor_ids}).mappings().all()
         autopay = SuperAdminService._live_autopay_map([int(row["vendor_id"]) for row in rows])
+        discounts = SuperAdminService._sales_discount_map([int(row["vendor_id"]) for row in rows])
         result: Dict[int, Dict[str, Any]] = {}
         for row in rows:
             start_dt = SuperAdminService._as_utc_datetime(row["current_period_start"])
@@ -408,7 +412,7 @@ class SuperAdminService:
                 "period_start": start_dt or row["current_period_start"],
                 "period_end": end_dt or row["current_period_end"],
                 "created_at": row["created_at"],
-                "next_charge": SuperAdminService._next_charge(row, autopay.get(int(row["vendor_id"])), now_utc),
+                "next_charge": SuperAdminService._next_charge(row, autopay.get(int(row["vendor_id"])), now_utc, discounts.get(int(row["vendor_id"]))),
             }
         return result
 
@@ -985,7 +989,36 @@ class SuperAdminService:
         return {int(row["vendor_id"]): row for row in db.session.execute(sql, {"vendor_ids": vendor_ids}).mappings()}
 
     @staticmethod
-    def _next_charge(row, autopay, now_utc) -> Optional[Dict[str, Any]]:
+    def _sales_discount_map(vendor_ids: List[int]) -> Dict[int, Any]:
+        """The discount each cafe has now (table owned by hfg-dashboard-service)."""
+        if not vendor_ids or not SuperAdminService._has_table("subscription_discounts"):
+            return {}
+        sql = text(
+            """
+            SELECT vendor_id, kind, percent, price_paise, package_code, billing_cycle
+            FROM subscription_discounts
+            WHERE vendor_id IN :vendor_ids AND active AND (payments IS NULL OR used_payments < payments)
+            """
+        ).bindparams(bindparam("vendor_ids", expanding=True))
+        return {int(row["vendor_id"]): row for row in db.session.execute(sql, {"vendor_ids": vendor_ids}).mappings()}
+
+    @staticmethod
+    def _discounted_paise(amount: int, terms: Dict[str, Any], discount) -> int:
+        """Same price as subscription_discount.with_row in hfg-dashboard-service."""
+        if (discount["package_code"] or terms.get("package_code")) != terms.get("package_code"):
+            return amount
+        if (discount["billing_cycle"] or terms.get("billing_cycle")) != terms.get("billing_cycle"):
+            return amount
+        if discount["kind"] == "percent":
+            price = int((Decimal(amount) * (100 - Decimal(discount["percent"])) / 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        else:
+            months = {"monthly": 1, "quarterly": 3, "yearly": 12}.get(terms.get("billing_cycle"), 1)
+            extra = Decimal(str(terms.get("extra_pc_monthly") or 0)) * 100 * int(terms.get("extra_pcs") or 0) * months
+            price = int(discount["price_paise"]) + int(extra)
+        return min(amount, max(100, price))
+
+    @staticmethod
+    def _next_charge(row, autopay, now_utc, discount=None) -> Optional[Dict[str, Any]]:
         """When the cafe pays next. period_end is not it: with autopay on it includes a retry grace."""
         if not SuperAdminService._subscription_is_effective(
             str(row["status"] or ""), row["current_period_start"], row["current_period_end"], now_utc
@@ -995,6 +1028,8 @@ class SuperAdminService:
         if autopay:
             return {"mode": "autopay", "date": autopay["charge_at"] or paid_through, "amount_paise": int(autopay["amount_paise"])}
         amount = int(row["recurring_paise"]) if row["recurring_paise"] else int(round(float(row["unit_amount"] or 0) * 100))
+        if discount and amount and row["terms"]:
+            amount = SuperAdminService._discounted_paise(amount, row["terms"], discount)
         return {"mode": "manual" if amount else "free", "date": paid_through, "amount_paise": amount}
 
     @staticmethod
@@ -1052,7 +1087,8 @@ class SuperAdminService:
                    s.external_ref,
                    s.created_at,
                    to_jsonb(s)->'commercial_terms'->>'paid_through' AS paid_through,
-                   to_jsonb(s)->'commercial_terms'->>'recurring_paise' AS recurring_paise
+                   to_jsonb(s)->'commercial_terms'->>'recurring_paise' AS recurring_paise,
+                   to_jsonb(s)->'commercial_terms' AS terms
             """
             + base_sql
             + " ORDER BY s.created_at DESC, s.id DESC LIMIT :limit OFFSET :offset"
@@ -1061,6 +1097,7 @@ class SuperAdminService:
 
         rows = db.session.execute(list_sql, params).mappings().all()
         autopay = SuperAdminService._live_autopay_map([int(row["vendor_id"]) for row in rows])
+        discounts = SuperAdminService._sales_discount_map([int(row["vendor_id"]) for row in rows])
         items = []
         now_utc = datetime.now(timezone.utc)
         for row in rows:
@@ -1093,7 +1130,7 @@ class SuperAdminService:
                     "currency": row["currency"],
                     "external_ref": row["external_ref"],
                     "created_at": row["created_at"],
-                    "next_charge": SuperAdminService._next_charge(row, autopay.get(int(row["vendor_id"])), now_utc),
+                    "next_charge": SuperAdminService._next_charge(row, autopay.get(int(row["vendor_id"])), now_utc, discounts.get(int(row["vendor_id"]))),
                 }
             )
 

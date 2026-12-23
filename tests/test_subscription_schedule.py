@@ -53,6 +53,21 @@ def test_forwards_with_the_member_name_and_audits(client, http):
     assert http.request.call_args.args == ('POST', UPSTREAM + '/withdraw')
 
 
+def test_discount_forwards_only_known_fields_with_the_member_name(client, http):
+    url = URL.replace('schedule', 'discount'); upstream = UPSTREAM.replace('schedule', 'discount')
+    assert client.post(url, json={}).status_code == 401
+    respond(http, 200, {'success': True, 'schedule': {}})
+    client.post(url, json={'kind': 'percent', 'percent': 20, 'payments': 3, 'reason': 'r', 'actor': 'forged', 'x': 1}, headers={**H, 'x-admin-user': 'Asha'})
+    assert http.request.call_args.args == ('POST', upstream)
+    assert http.request.call_args.kwargs['json'] == {'kind': 'percent', 'percent': 20, 'price': None, 'package_code': None, 'billing_cycle': None,
+                                                     'payments': 3, 'reason': 'r', 'actor': 'Asha'}
+    for action in ('approval', 'remove'):
+        assert client.post(f'{url}/{action}', headers=H).status_code == 200
+        assert http.request.call_args.args == ('POST', f'{upstream}/{action}')
+        assert admin_auth.permission_for('POST', f'/admin/vendors/7/subscriptions/discount/{action}') == 'money.write'
+    assert admin_auth.permission_for('POST', '/admin/vendors/7/subscriptions/discount') == 'money.write'
+
+
 def test_failures_are_readable(client, http):
     assert client.post(URL, data='x', headers=H).status_code == 400
     respond(http, 400, {'success': False, 'message': 'The date cannot be in the past'})
@@ -79,6 +94,11 @@ def test_next_charge_of_a_row():
     assert SuperAdminService._next_charge(row, None, now) == {'mode': 'manual', 'date': row['paid_through'], 'amount_paise': 149900}
     debit = now + timedelta(days=10)
     assert SuperAdminService._next_charge(row, {'charge_at': debit, 'amount_paise': 239900}, now) == {'mode': 'autopay', 'date': debit, 'amount_paise': 239900}
+    row['terms'] = {'package_code': 'base', 'billing_cycle': 'monthly', 'extra_pc_monthly': 100.0, 'extra_pcs': 2}
+    percent = dict(kind='percent', percent=20, price_paise=None, package_code=None, billing_cycle=None)
+    fixed = dict(kind='fixed', percent=None, price_paise=99900, package_code='base', billing_cycle='monthly')
+    amount = lambda discount: SuperAdminService._next_charge(row, None, now, discount)['amount_paise']
+    assert amount(percent) == 119920 and amount(fixed) == 119900 and amount(dict(fixed, package_code='pro')) == 149900
     free = dict(row, paid_through=None, recurring_paise=None)
     assert SuperAdminService._next_charge(free, None, now) == {'mode': 'free', 'date': row['current_period_end'], 'amount_paise': 0}
     assert SuperAdminService._next_charge(dict(row, status='expired'), None, now) is None
@@ -91,7 +111,7 @@ def test_list_query_on_postgres():
     db.init_app(app)
     with app.app_context():
         for statement in (
-            'DROP TABLE IF EXISTS subscription_mandates, subscriptions, packages, vendors CASCADE',
+            'DROP TABLE IF EXISTS subscription_discounts, subscription_mandates, subscriptions, packages, vendors CASCADE',
             'CREATE TABLE vendors (id INT PRIMARY KEY, cafe_name TEXT, display_name TEXT, owner_name TEXT)',
             'CREATE TABLE packages (id INT PRIMARY KEY, code TEXT, name TEXT, pc_limit INT)',
             'CREATE TABLE subscriptions (id INT PRIMARY KEY, vendor_id INT, package_id INT, status TEXT, unit_amount NUMERIC, currency TEXT, '
@@ -105,5 +125,10 @@ def test_list_query_on_postgres():
         rows = {r['vendor_id']: r['next_charge'] for r in SuperAdminService.list_subscriptions()['subscriptions']}
         assert rows[1]['mode'] == 'autopay' and rows[1]['amount_paise'] == 20000 and rows[1]['date'].isoformat().startswith('2027-01-05')
         assert rows[2] == {'mode': 'manual', 'date': '2027-01-10T00:00:00+00:00', 'amount_paise': 10000}
+        db.session.connection().exec_driver_sql("CREATE TABLE subscription_discounts AS SELECT 2 AS vendor_id, 'percent' AS kind, 25.5::numeric AS percent, "
+                                                "NULL::bigint AS price_paise, NULL AS package_code, NULL AS billing_cycle, 3 AS payments, 1 AS used_payments, TRUE AS active")
+        db.session.commit(); SuperAdminService._table_cache.clear()
+        rows = {r['vendor_id']: r['next_charge'] for r in SuperAdminService.list_subscriptions()['subscriptions']}
+        assert rows[1]['amount_paise'] == 20000 and rows[2]['amount_paise'] == 7450
         cafes = SuperAdminService._subscription_snapshot_map([1, 2])  # the plan column of All cafes
         assert {vendor: cafe['next_charge'] for vendor, cafe in cafes.items()} == rows
