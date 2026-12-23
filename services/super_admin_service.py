@@ -344,7 +344,9 @@ class SuperAdminService:
                    external_ref,
                    current_period_start,
                    current_period_end,
-                   created_at
+                   created_at,
+                   paid_through,
+                   recurring_paise
             FROM (
                 SELECT s.vendor_id,
                        s.status,
@@ -357,6 +359,8 @@ class SuperAdminService:
                        s.current_period_start,
                        s.current_period_end,
                        s.created_at,
+                       to_jsonb(s)->'commercial_terms'->>'paid_through' AS paid_through,
+                       to_jsonb(s)->'commercial_terms'->>'recurring_paise' AS recurring_paise,
                        ROW_NUMBER() OVER (
                          PARTITION BY s.vendor_id
                          ORDER BY s.created_at DESC, s.id DESC
@@ -371,6 +375,7 @@ class SuperAdminService:
 
         now_utc = datetime.now(timezone.utc)
         rows = db.session.execute(sql, {"vendor_ids": vendor_ids}).mappings().all()
+        autopay = SuperAdminService._live_autopay_map([int(row["vendor_id"]) for row in rows])
         result: Dict[int, Dict[str, Any]] = {}
         for row in rows:
             start_dt = SuperAdminService._as_utc_datetime(row["current_period_start"])
@@ -403,6 +408,7 @@ class SuperAdminService:
                 "period_start": start_dt or row["current_period_start"],
                 "period_end": end_dt or row["current_period_end"],
                 "created_at": row["created_at"],
+                "next_charge": SuperAdminService._next_charge(row, autopay.get(int(row["vendor_id"])), now_utc),
             }
         return result
 
