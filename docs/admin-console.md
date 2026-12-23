@@ -51,3 +51,12 @@ Cafe → Devices lists the kiosk PCs and PS TVs linked to a cafe and unlinks the
 the cafe can link them again. `GET /api/admin/vendors/<id>/devices` and `POST .../devices/unlink` (body
 `{"console_ids": [..]}` or `{"all": true}`) forward to hfg-dashboard-service, which must be deployed first. No
 migration. Needs cafes.write (owner, admin, operations). A device with a running session is skipped.
+
+## Cafe bookings
+
+Cafe → Bookings lists every booking of a cafe (upcoming, playing now, past, discarded) and can change the time or
+station of one that has not started, or discard it with no refund, a refund to the original payment, or Hash wallet
+credit. `GET /api/admin/vendors/<id>/bookings`, `GET .../bookings/<booking>/options`, `PATCH .../bookings/<booking>`
+and `POST .../bookings/discard` forward to hfg-booking (`BOOKING_SERVICE_URL`), which must be deployed first and have
+the same `SUPER_ADMIN_API_KEY`. No migration. Changes need cafes.write (owner, admin, operations). A running session
+can't be discarded. "Refund to original payment" records a pending refund; it does not send the money.
