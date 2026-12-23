@@ -105,3 +105,5 @@ def test_list_query_on_postgres():
         rows = {r['vendor_id']: r['next_charge'] for r in SuperAdminService.list_subscriptions()['subscriptions']}
         assert rows[1]['mode'] == 'autopay' and rows[1]['amount_paise'] == 20000 and rows[1]['date'].isoformat().startswith('2027-01-05')
         assert rows[2] == {'mode': 'manual', 'date': '2027-01-10T00:00:00+00:00', 'amount_paise': 10000}
+        cafes = SuperAdminService._subscription_snapshot_map([1, 2])  # the plan column of All cafes
+        assert {vendor: cafe['next_charge'] for vendor, cafe in cafes.items()} == rows
