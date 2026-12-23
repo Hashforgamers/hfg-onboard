@@ -23,6 +23,7 @@ from controllers.admin_console_controller import admin_console_bp
 from controllers.cafe_winback_controller import cafe_winback_bp
 from controllers.delay_strikes_controller import delay_strikes_bp
 from controllers.cafe_devices_controller import cafe_devices_bp
+from controllers.subscription_schedule_controller import subscription_schedule_bp
 from controllers.tv_releases_controller import tv_releases_bp
 
 
@@ -90,6 +91,7 @@ def create_app():
     app.register_blueprint(cafe_winback_bp, url_prefix='/api')
     app.register_blueprint(delay_strikes_bp, url_prefix='/api')
     app.register_blueprint(cafe_devices_bp, url_prefix='/api')
+    app.register_blueprint(subscription_schedule_bp, url_prefix='/api')
     app.register_blueprint(tv_releases_bp, url_prefix='/api')
 
     # Configure logging
