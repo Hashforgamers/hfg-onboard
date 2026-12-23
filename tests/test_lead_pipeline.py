@@ -15,7 +15,7 @@ from sqlalchemy import text
 from controllers import onboarding_leads_controller as controller
 from services import lead_pipeline as pipeline
 from services import onboarding_leads as leads
-from test_onboarding_leads import body, pg  # noqa: F401  (pg is a fixture)
+from test_onboarding_leads import body, pg, run_paid_stage_migration  # noqa: F401  (pg is a fixture)
 
 ME = {'email': 'asha@hashforgamers.com', 'name': 'Asha'}
 
@@ -341,3 +341,124 @@ def test_pg_old_lead_continuing_on_new_form_keeps_its_place(ready):
     row = pg.execute(text('SELECT max_step_reached, total_steps FROM onboarding_leads WHERE lead_session_id = CAST(:l AS uuid)'),
                      {'l': session_id}).mappings().one()
     assert row['max_step_reached'] == 2 and row['total_steps'] == 4
+
+
+# --- first plan paid ------------------------------------------------------------------------------
+
+BILLING = """
+DROP TABLE IF EXISTS subscription_checkouts, transactions, subscriptions CASCADE;
+CREATE TABLE subscriptions (id SERIAL PRIMARY KEY, vendor_id INTEGER, package_id INTEGER, status VARCHAR(20), unit_amount NUMERIC,
+  external_ref VARCHAR(64), current_period_start TIMESTAMPTZ DEFAULT now(), current_period_end TIMESTAMPTZ DEFAULT now() + interval '30 days',
+  created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE subscription_checkouts (id VARCHAR(36) PRIMARY KEY, vendor_id INTEGER, payment_id VARCHAR(80), state VARCHAR(24),
+  snapshot JSON, paid_at TIMESTAMPTZ);
+CREATE TABLE transactions (id SERIAL PRIMARY KEY, vendor_id INTEGER, booking_id INTEGER, booked_date DATE);
+"""
+
+
+@pytest.fixture
+def billing(ready):
+    ready.execute(text(BILLING))
+    ready.commit()
+    run_paid_stage_migration(ready)
+    yield ready
+    ready.rollback()
+    ready.execute(text('DROP TABLE subscription_checkouts, transactions, subscriptions, cafe_winbacks CASCADE'))
+    ready.commit()
+
+
+def converted_lead(pg, vendor_id, **overrides):
+    pg.execute(text('INSERT INTO vendors (id) VALUES (:v) ON CONFLICT DO NOTHING'), {'v': vendor_id})
+    lead_id = make_lead(pg, **overrides)
+    pipeline.update_lead(lead_id, {'stage': 'converted', 'vendor_id': vendor_id}, ME, session=pg)
+    return lead_id
+
+
+def plan(pg, vendor_id, amount, ref):
+    pg.execute(text("INSERT INTO subscriptions (vendor_id, status, unit_amount, external_ref) VALUES (:v, 'active', :a, :r)"),
+               {'v': vendor_id, 'a': amount, 'r': ref})
+    pg.commit()
+
+
+def checkout(pg, vendor_id, paise, state='paid', payment_id='pay_x', days_ago=0):
+    pg.execute(text("""INSERT INTO subscription_checkouts VALUES (:i, :v, :p, :s, CAST(:snap AS json), now() - make_interval(days => :d))"""),
+               {'i': str(uuid.uuid4()), 'v': vendor_id, 'p': payment_id, 's': state, 'snap': f'{{"amount_paise": {paise}}}', 'd': days_ago})
+    pg.commit()
+
+
+def test_pg_only_captured_plan_payments_move_a_lead_to_paid(billing):
+    pg = billing
+    free, one_rupee, team_set, online, autopay, renewed, pending = (converted_lead(pg, v) for v in range(701, 708))
+    plan(pg, 701, 0, 'free:abc')
+    plan(pg, 702, 1, 'pay_trial')
+    plan(pg, 703, 1499, 'super_admin_dashboard')  # a price typed by the team is not a payment
+    plan(pg, 704, 1499, 'pay_first')
+    plan(pg, 705, 2999, 'sub_auto')
+    checkout(pg, 706, 599900, days_ago=3)
+    checkout(pg, 706, 299900, days_ago=1)
+    checkout(pg, 707, 149900, state='mandate_pending', payment_id=None)
+
+    assert sorted(pipeline.sync_paid(session=pg, force=True)) == sorted([online, autopay, renewed])
+    assert pipeline.sync_paid(session=pg, force=True) == []
+    data = listing(pg)
+    rows = {row['id']: row for row in data['leads']}
+    assert data['stage_counts']['paid'] == 3 and data['stage_counts']['converted'] == 4
+    assert rows[online]['paid_amount'] == 1499 and rows[online]['paid_source'] == 'online'
+    assert rows[renewed]['paid_amount'] == 5999  # the first payment, not the latest
+    assert rows[team_set]['usage']['team_plan_amount'] == 1499 and rows[online]['usage']['team_plan_amount'] is None
+    last = activities(pg, online)[-1]['meta']
+    assert last['to'] == 'paid' and last['from'] == 'converted' and last['auto'] and last['amount'] == 1499
+    # Conversions still count every lead that became a cafe.
+    kpis = pipeline.stats({}, session=pg)['kpis']
+    assert kpis['converted'] == 7 and kpis['paid'] == 3 and kpis['paid_this_month'] >= 1 and kpis['paid_rate'] == round(3 / 7, 4)
+    assert pipeline.sync_conversions(session=pg, force=True) == []  # never pulls a paid lead back
+
+
+def test_pg_paid_by_hand_and_undo(billing):
+    pg = billing
+    lead_id = converted_lead(pg, 711)
+    lead = pipeline.update_lead(lead_id, {'stage': 'paid'}, ME, session=pg)
+    assert lead['stage'] == 'paid' and lead['paid_source'] == 'manual' and lead['paid_at'] and lead['paid_amount'] is None
+    # Marked by mistake: undo forgets it, and a real payment later still moves the lead.
+    lead = pipeline.update_lead(lead_id, {'stage': 'converted'}, ME, session=pg)
+    assert lead['paid_at'] is None and lead['paid_source'] is None and lead['converted_at']
+    plan(pg, 711, 1499, 'pay_real')
+    assert pipeline.sync_paid(session=pg, force=True) == [lead_id]
+    # Moving it out by hand after a real payment sticks.
+    pipeline.update_lead(lead_id, {'stage': 'converted'}, ME, session=pg)
+    assert pipeline.sync_paid(session=pg, force=True) == []
+    lead = pipeline.update_lead(lead_id, {'stage': 'paid'}, ME, session=pg)
+    assert lead['paid_source'] == 'online' and lead['paid_amount'] == 1499
+
+
+def test_pg_manual_mark_gets_the_real_amount(billing):
+    pg = billing
+    lead_id = converted_lead(pg, 712)
+    pipeline.update_lead(lead_id, {'stage': 'paid'}, ME, session=pg)
+    checkout(pg, 712, 149900)
+    assert pipeline.sync_paid(session=pg, force=True) == []
+    lead = pipeline.get_lead(lead_id, session=pg)
+    assert lead['paid_source'] == 'online' and lead['paid_amount'] == 1499
+
+
+def test_pg_usage_counts_bookings_of_the_last_week(billing):
+    pg = billing
+    lead_id = converted_lead(pg, 713)
+    quiet = converted_lead(pg, 714)
+    pg.execute(text("INSERT INTO transactions (vendor_id, booking_id, booked_date) VALUES (713, 1, CURRENT_DATE), (713, 1, CURRENT_DATE), "
+                    "(713, 2, CURRENT_DATE - 6), (713, 3, CURRENT_DATE - 7), (714, 4, CURRENT_DATE - 20)"))
+    pg.commit()
+    rows = {row['id']: row['usage'] for row in listing(pg)['leads']}
+    assert rows[lead_id]['bookings_7d'] == 2 and rows[quiet]['bookings_7d'] == 0 and rows[quiet]['last_used_on']
+
+
+def test_pg_board_works_before_the_paid_migration(ready):
+    pg = ready
+    lead_id = make_lead(pg)
+    assert pipeline.sync_paid(session=pg, force=True) == []
+    lead = pipeline.update_lead(lead_id, {'stage': 'converted', 'vendor_id': 42}, ME, session=pg)
+    assert lead['paid_at'] is None and pipeline.stats({}, session=pg)['kpis']['paid'] == 0
+    assert listing(pg)['stage_counts']['paid'] == 0
+    with pytest.raises(pipeline.PipelineError, match='20261223_paid_stage'):
+        pipeline.update_lead(lead_id, {'stage': 'paid'}, ME, session=pg)
+    pg.rollback()

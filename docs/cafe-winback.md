@@ -18,9 +18,15 @@ Every cafe whose latest status is `suspended` or `inactive`, or `active` but hid
 (`cafe_winbacks` row). `left_reason` says how it left; `churn_reason` is what the owner told us.
 
 Stages: identified → contacted → interested → reverifying (documents) → offer_sent →
-reactivated, or not_interested (reason required). The first call / WhatsApp / email moves an
+reactivated → paid, or not_interested (reason required). The first call / WhatsApp / email moves an
 identified cafe to contacted. A tracked cafe that is live in the app again is moved to
 reactivated automatically (at most once a minute, when the console loads the list).
+
+`reactivated` only means the plan is running (a claimed offer collects no money). A reactivated
+cafe moves to `paid` ("Paid again") by itself when Razorpay captures a plan payment made after
+the team started on it, or after it was last moved back into the pipeline. The team can also
+move it by hand. Needs `sql/20261223_paid_stage.sql`; see "First plan paid" in
+`onboarding-leads.md`. Every "reactivated" number includes paid cafes.
 
 ## Endpoints (all need the super-admin key; writes need `cafes.write`)
 

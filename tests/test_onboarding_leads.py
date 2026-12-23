@@ -173,6 +173,16 @@ def reset_tables(connection):
     connection.commit()
 
 
+def run_paid_stage_migration(connection):
+    """sql/20261223_paid_stage.sql, twice because it must be safe to rerun."""
+    # The file updates both boards; this suite only needs a stand-in for the win-back table.
+    connection.execute(text('CREATE TABLE IF NOT EXISTS cafe_winbacks (vendor_id INTEGER PRIMARY KEY, stage VARCHAR(20))'))
+    connection.commit()
+    for _ in range(2):
+        connection.exec_driver_sql((SQL_DIR / '20261223_paid_stage.sql').read_text())
+    connection.commit()
+
+
 @pytest.fixture
 def pg():
     url = os.getenv('ONBOARDING_LEADS_TEST_DATABASE_URL')

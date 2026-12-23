@@ -1,5 +1,6 @@
 """Onboarding leads: public autosave from the self-onboarding form, admin follow-up views."""
 import json
+import threading
 
 from flask import Blueprint, current_app, jsonify, request
 
@@ -9,6 +10,9 @@ from services import lead_pipeline as pipeline
 from services import onboarding_leads as leads
 
 onboarding_leads_bp = Blueprint('onboarding_leads', __name__)
+# The console asks for the list and the numbers at the same time: the second request waits for
+# the first one's sync, so both show cafes that have just moved.
+_sync_lock = threading.Lock()
 
 RATE_LIMIT_PER_WINDOW = 120
 RATE_LIMIT_WINDOW_SECONDS = 600
@@ -81,7 +85,9 @@ def _run(fn):
 
 def _sync_quietly():
     try:
-        pipeline.sync_conversions()
+        with _sync_lock:
+            pipeline.sync_conversions()
+            pipeline.sync_paid()
     except Exception as exc:
         db.session.rollback()
         current_app.logger.warning('lead_conversion_sync_failed exception_type=%s', type(exc).__name__)

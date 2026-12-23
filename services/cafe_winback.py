@@ -5,7 +5,7 @@ it is hidden (plan ended, no plan or no opening hours), or it was suspended / se
 inactive. The team works each one through stages:
 
     identified -> contacted -> interested -> reverifying (documents) -> offer_sent
-    -> reactivated, or not_interested (a reason is required)
+    -> reactivated -> paid, or not_interested (a reason is required)
 
 A cafe gets a ``cafe_winbacks`` row the first time the team touches it; until then it
 shows as "identified". Every call, WhatsApp, email, offer, document request, note,
@@ -13,7 +13,8 @@ reminder and stage change is a row in ``cafe_winback_activities``.
 
 A cafe moves to reactivated automatically once it is live in the app again
 (``sync_reactivations``), for example after it claims a comeback offer and the team
-activates it.
+activates it. Reactivated only means the plan is running: the cafe moves on to paid once it
+makes a real plan payment after we started winning it back (``sync_paid``).
 
 Comeback offers reuse the one-time promotion links (vendor_promotion_tokens and
 /api/promotions/early-onboard/claim) with ``promo_code = winback:<plan>:<price>:<days>``.
@@ -31,15 +32,17 @@ from flask import current_app, has_app_context
 from sqlalchemy import text
 
 from db.extensions import db
-from services.lead_pipeline import OUTCOMES, PipelineError, _END_OF_TODAY, _clip, _iso, _parse_dt, _row, TZ
+from services import plan_payments
+from services.lead_pipeline import OUTCOMES, PAID_NOT_READY_MESSAGE, PipelineError, _END_OF_TODAY, _clip, _iso, _parse_dt, _row, TZ
 from services.demo_mode import not_demo_sql
 
-STAGES = ('identified', 'contacted', 'interested', 'reverifying', 'offer_sent', 'reactivated', 'not_interested')
+STAGES = ('identified', 'contacted', 'interested', 'reverifying', 'offer_sent', 'reactivated', 'paid', 'not_interested')
+BACK_STAGES = ('reactivated', 'paid')  # a paying cafe still counts as won back
 OPEN_STAGES = ('identified', 'contacted', 'interested', 'reverifying', 'offer_sent')
 WORKING_STAGES = ('contacted', 'interested', 'reverifying', 'offer_sent')
 STAGE_LABELS = {
     'identified': 'Identified', 'contacted': 'Contacted', 'interested': 'Interested', 'reverifying': 'Re-verifying docs',
-    'offer_sent': 'Offer sent', 'reactivated': 'Reactivated', 'not_interested': 'Not interested',
+    'offer_sent': 'Offer sent', 'reactivated': 'Reactivated', 'paid': 'Paid again', 'not_interested': 'Not interested',
 }
 LEFT_REASONS = {
     'plan_ended': 'Plan ended', 'no_plan': 'Never took a plan', 'no_hours': 'No opening hours',
@@ -72,6 +75,8 @@ MAX_BULK = 200
 _EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
 _PLAN_RE = re.compile(r'^[a-z0-9_]{2,40}$')
 _OPEN_SQL = "b.stage IN ('identified','contacted','interested','reverifying','offer_sent')"
+
+_BACK_SQL = "b.stage IN ('reactivated','paid')"
 
 NOT_READY_MESSAGE = 'The win-back tables are missing. Run sql/20261205_cafe_winback.sql on Neon, then retry.'
 
@@ -158,7 +163,8 @@ def _base_sql(session):
         (w.vendor_id IS NOT NULL) AS tracked,
         COALESCE(w.stage, 'identified') AS stage, w.churn_reason, w.churn_note, w.lost_reason, w.owner_email, w.owner_name AS assignee_name,
         w.next_follow_up_at, COALESCE(w.priority, 'normal') AS priority, w.offer, w.offer_sent_at, w.offer_claimed_at,
-        w.docs_requested_at, w.reactivated_at, w.stage_changed_at, w.last_activity_at,
+        w.docs_requested_at, w.reactivated_at, (to_jsonb(w)->>'paid_at')::timestamptz AS paid_at,
+        (to_jsonb(w)->>'paid_amount')::float AS paid_amount, to_jsonb(w)->>'paid_source' AS paid_source, w.stage_changed_at, w.last_activity_at,
         0 AS score
       FROM vendors v
       LEFT JOIN LATERAL (
@@ -195,7 +201,7 @@ def _base_sql(session):
 
 # Win-back cafes stay out of the document review queue until the owner is talking to us again:
 # reviewing papers for a cafe nobody has reached yet is wasted work.
-REVIEW_STAGES = ('interested', 'reverifying', 'offer_sent', 'reactivated')
+REVIEW_STAGES = ('interested', 'reverifying', 'offer_sent', 'reactivated', 'paid')
 PARKED_STAGES = ('identified', 'contacted', 'not_interested')
 # An untracked cafe only counts as lost once it has been around this long, so a freshly
 # activated cafe that is still setting up keeps its normal review flow.
@@ -261,8 +267,25 @@ def _decorate(row):
     cafe['left_reason_label'] = LEFT_REASONS.get(cafe.get('left_reason'), cafe.get('left_reason'))
     cafe['plan_amount'] = float(cafe['plan_amount']) if cafe.get('plan_amount') is not None else None
     cafe['churned_days'] = _days_since(row.get('churned_at'))
-    cafe['hidden_again'] = cafe.get('stage') == 'reactivated' and not cafe.get('live_in_app')
+    cafe['hidden_again'] = cafe.get('stage') in BACK_STAGES and not cafe.get('live_in_app')
     return cafe
+
+
+def _add_signals(cafes, session):
+    """Usage and plan hints for cafes that came back. Best effort."""
+    back = [c for c in cafes if c.get('stage') in BACK_STAGES]
+    if not back:
+        return cafes
+    try:
+        found = plan_payments.signals(session, [c['vendor_id'] for c in back])
+    except Exception as exc:
+        session.rollback()
+        if has_app_context():
+            current_app.logger.warning('winback_signals_failed exception_type=%s', type(exc).__name__)
+        return cafes
+    for c in back:
+        c['usage'] = found.get(c['vendor_id'])
+    return cafes
 
 
 def _days_since(value):
@@ -402,7 +425,7 @@ def list_cafes(filters, session=None):
         FROM {base}{due_where}{joiner}{_OPEN_SQL}
     """), due_params).mappings().one()
     return {
-        'cafes': rows[start:start + filters['per_page']],
+        'cafes': _add_signals(rows[start:start + filters['per_page']], session),
         'total': total,
         'page': filters['page'],
         'per_page': filters['per_page'],
@@ -463,7 +486,7 @@ def get_cafe(vendor_id, session=None):
                           {'vendor_id': vendor_id}).mappings().first()
     if not row:
         return None
-    cafe = _decorate(row)
+    cafe = _add_signals([_decorate(row)], session)[0]
     extra = session.execute(text('SELECT notes FROM cafe_winbacks WHERE vendor_id = :vendor_id'),
                             {'vendor_id': vendor_id}).mappings().first()
     cafe['notes'] = (extra or {}).get('notes') if extra else None
@@ -511,12 +534,22 @@ def _lock(session, vendor_id):
     ), {'vendor_id': vendor_id}).mappings().one()
 
 
-def _stage_sets(new_stage, sets, params):
+def _stage_sets(new_stage, sets, params, old_stage=None):
     sets += ['stage = :stage', 'stage_changed_at = now()']
     params['stage'] = new_stage
-    if new_stage in ('reactivated', 'not_interested'):
+    if new_stage in ('reactivated', 'paid', 'not_interested'):
         sets.append('next_follow_up_at = NULL')
-    if new_stage == 'reactivated':
+    if new_stage == 'paid':
+        sets.append("paid_source = CASE WHEN paid_at IS NULL THEN 'manual' ELSE paid_source END")
+        sets.append('paid_at = COALESCE(paid_at, now())')
+    elif old_stage in BACK_STAGES and new_stage != 'reactivated':
+        # Working the cafe again: the next payment counts, the old one does not (see sync_paid).
+        sets += ['paid_at = NULL', 'paid_amount = NULL', 'paid_source = NULL']
+    elif old_stage == 'paid':
+        # Back to reactivated: forget a manual mark, remember a real payment.
+        sets.append("paid_at = CASE WHEN paid_source = 'online' THEN paid_at END")
+        sets.append("paid_source = CASE WHEN paid_source = 'online' THEN paid_source END")
+    if new_stage in BACK_STAGES:
         sets.append('reactivated_at = COALESCE(reactivated_at, now())')
     if new_stage != 'not_interested':
         sets.append('lost_reason = NULL')
@@ -534,11 +567,15 @@ def update_cafe(vendor_id, data, actor, session=None):
         stage = str(data.get('stage') or '').strip().lower()
         if stage not in STAGES:
             raise PipelineError('Invalid stage')
+        paid_ready = plan_payments.paid_columns_ready(session, 'cafe_winbacks')
+        if stage == 'paid' and not paid_ready:
+            raise PipelineError(PAID_NOT_READY_MESSAGE, 409)
         lost_reason = _clip(data.get('lost_reason'), 200)
         if stage == 'not_interested' and not lost_reason:
             raise PipelineError('Give a reason when marking a cafe not interested')
         if stage != current['stage'] or (stage == 'not_interested' and lost_reason):
-            _stage_sets(stage, sets, params)
+            old = current['stage'] if paid_ready else None
+            _stage_sets(stage, sets, params, old)
             if stage == 'not_interested':
                 sets.append('lost_reason = :lost_reason')
                 params['lost_reason'] = lost_reason
@@ -674,7 +711,7 @@ def _apply_activity(session, vendor_id, current, kind, body, outcome, actor, fol
     target = move_to
     if not target and kind in TOUCH_TYPES and current['stage'] == 'identified' and outcome not in ('failed', 'wrong_number'):
         target = 'contacted'
-    if target and target != current['stage'] and current['stage'] != 'reactivated':
+    if target and target != current['stage'] and current['stage'] not in BACK_STAGES:
         _stage_sets(target, sets, params)
     else:
         target = None
@@ -694,6 +731,7 @@ def _apply_activity(session, vendor_id, current, kind, body, outcome, actor, fol
 # --- reactivation ------------------------------------------------------------------------
 
 _sync_cache = {'at': 0.0}
+_paid_sync_cache = {'at': 0.0}
 
 
 def sync_reactivations(session=None, force=False):
@@ -704,7 +742,7 @@ def sync_reactivations(session=None, force=False):
     _sync_cache['at'] = time.monotonic()
     session = session or db.session
     rows = session.execute(text(
-        f"SELECT b.vendor_id, b.stage FROM {_base_sql(session)} WHERE b.tracked AND b.live_in_app AND b.stage <> 'reactivated'"
+        f"SELECT b.vendor_id, b.stage FROM {_base_sql(session)} WHERE b.tracked AND b.live_in_app AND NOT {_BACK_SQL}"
     )).mappings().all()
     for r in rows:
         session.execute(text("""
@@ -715,6 +753,46 @@ def sync_reactivations(session=None, force=False):
         _log(session, r['vendor_id'], 'stage_change', None, '', None, {'from': r['stage'], 'to': 'reactivated', 'auto': True})
     session.commit()
     return [r['vendor_id'] for r in rows]
+
+
+def sync_paid(session=None, force=False):
+    """Move reactivated cafes that made a real plan payment to paid. Runs at
+    most once a minute per process unless forced. Only payments after the team started on the cafe count (or after it
+    was last moved back into the pipeline), so what it paid before leaving never does.
+    Returns the cafe ids it moved."""
+    if not force and time.monotonic() - _paid_sync_cache['at'] < 60:
+        return []
+    _paid_sync_cache['at'] = time.monotonic()
+    session = session or db.session
+    payments = plan_payments.payments_sql(session)
+    if not payments or not plan_payments.paid_columns_ready(session, 'cafe_winbacks'):
+        return []
+    # DISTINCT ON picks the first payment that counts; a manual mark gets the real amount.
+    rows = session.execute(text(f"""
+        WITH target AS (
+            SELECT DISTINCT ON (w.vendor_id) w.vendor_id, w.stage AS old_stage, w.paid_source AS old_source, p.paid_at, p.amount
+            FROM cafe_winbacks w JOIN {payments} p ON p.vendor_id = w.vendor_id
+            WHERE ((w.stage = 'reactivated' AND w.paid_at IS NULL) OR (w.stage = 'paid' AND w.paid_source = 'manual'))
+              AND p.paid_at >= GREATEST(w.created_at, COALESCE((
+                    SELECT max(a.created_at) FROM cafe_winback_activities a
+                    WHERE a.vendor_id = w.vendor_id AND a.type = 'stage_change'
+                      AND a.meta->>'from' IN ('reactivated', 'paid') AND a.meta->>'to' NOT IN ('reactivated', 'paid')
+                  ), w.created_at))
+            ORDER BY w.vendor_id, p.paid_at
+        )
+        UPDATE cafe_winbacks w SET stage = 'paid', paid_at = t.paid_at, paid_amount = t.amount, paid_source = 'online',
+               stage_changed_at = CASE WHEN t.old_stage = 'paid' THEN w.stage_changed_at ELSE now() END,
+               next_follow_up_at = NULL
+        FROM target t WHERE w.vendor_id = t.vendor_id
+          AND w.stage = t.old_stage AND w.paid_source IS NOT DISTINCT FROM t.old_source  -- another worker may have moved it
+        RETURNING w.vendor_id, t.old_stage, t.amount
+    """)).mappings().all()
+    moved = [r for r in rows if r['old_stage'] != 'paid']
+    for r in moved:
+        _log(session, r['vendor_id'], 'stage_change', None, '', None,
+             {'from': r['old_stage'], 'to': 'paid', 'auto': True, 'amount': float(r['amount'])})
+    session.commit()
+    return [r['vendor_id'] for r in moved]
 
 
 def mark_offer_claimed(vendor_id, package_code, session=None):
@@ -750,7 +828,9 @@ def stats(filters, session=None):
           count(*) FILTER (WHERE {_OPEN_SQL}) AS open,
           count(*) FILTER (WHERE b.stage = 'identified') AS untouched,
           count(*) FILTER (WHERE b.stage IN ('contacted','interested','reverifying','offer_sent')) AS working,
-          count(*) FILTER (WHERE b.stage = 'reactivated') AS reactivated,
+          count(*) FILTER (WHERE {_BACK_SQL}) AS reactivated,
+          count(*) FILTER (WHERE b.stage = 'paid') AS paid,
+          count(*) FILTER (WHERE b.stage = 'paid' AND b.paid_at >= {month}) AS paid_this_month,
           count(*) FILTER (WHERE b.stage = 'not_interested') AS not_interested,
           count(*) FILTER (WHERE {_OPEN_SQL} AND COALESCE(b.owner_email, '') = '') AS unassigned,
           count(*) FILTER (WHERE {_OPEN_SQL} AND b.next_follow_up_at < {_END_OF_TODAY}) AS follow_ups_due,
@@ -759,16 +839,17 @@ def stats(filters, session=None):
           count(*) FILTER (WHERE b.offer_claimed_at IS NOT NULL) AS offers_claimed,
           count(*) FILTER (WHERE b.reactivated_at >= {month}) AS reactivated_this_month,
           count(*) FILTER (WHERE b.reactivated_at >= {last_month} AND b.reactivated_at < {month}) AS reactivated_last_month,
-          count(*) FILTER (WHERE b.docs_unrecorded > 0 AND b.stage <> 'reactivated') AS docs_unreviewed,
-          COALESCE(sum(b.plan_amount) FILTER (WHERE b.stage = 'reactivated' AND b.live_in_app), 0) AS recovered_amount,
+          count(*) FILTER (WHERE b.docs_unrecorded > 0 AND NOT {_BACK_SQL}) AS docs_unreviewed,
+          COALESCE(sum(b.plan_amount) FILTER (WHERE {_BACK_SQL} AND b.live_in_app), 0) AS recovered_amount,
           COALESCE(sum(b.plan_amount) FILTER (WHERE {_OPEN_SQL} AND b.plan_amount > 1), 0) AS lost_amount,
           percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (b.reactivated_at - b.churned_at)) / 86400.0)
-            FILTER (WHERE b.stage = 'reactivated' AND b.reactivated_at IS NOT NULL AND b.churned_at IS NOT NULL) AS median_days_to_win
+            FILTER (WHERE {_BACK_SQL} AND b.reactivated_at IS NOT NULL AND b.churned_at IS NOT NULL) AS median_days_to_win
         FROM {base}{where}
     """), params).mappings().one())
     median = k.pop('median_days_to_win')
     kpis = {key: (float(value) if key.endswith('_amount') else int(value or 0)) for key, value in k.items()}
     kpis['win_back_rate'] = round(kpis['reactivated'] / kpis['total'], 4) if kpis['total'] else 0.0
+    kpis['paid_rate'] = round(kpis['paid'] / kpis['reactivated'], 4) if kpis['reactivated'] else 0.0  # won-back cafes that paid
     contacted_ever = kpis['working'] + kpis['reactivated'] + kpis['not_interested']
     kpis['contact_rate'] = round(contacted_ever / kpis['total'], 4) if kpis['total'] else 0.0
     kpis['offer_claim_rate'] = round(kpis['offers_claimed'] / kpis['offers_sent'], 4) if kpis['offers_sent'] else 0.0
@@ -779,19 +860,20 @@ def stats(filters, session=None):
     by_left = [{'reason': r['reason'], 'label': LEFT_REASONS.get(r['reason'], r['reason']), 'total': int(r['total']),
                 'reactivated': int(r['reactivated'])}
                for r in session.execute(text(f"""
-        SELECT b.left_reason AS reason, count(*) AS total, count(*) FILTER (WHERE b.stage = 'reactivated') AS reactivated
+        SELECT b.left_reason AS reason, count(*) AS total, count(*) FILTER (WHERE {_BACK_SQL}) AS reactivated
         FROM {base}{where} GROUP BY 1 ORDER BY 2 DESC"""), params).mappings().all()]
     by_churn = [{'reason': r['reason'], 'total': int(r['total']), 'reactivated': int(r['reactivated'])}
                 for r in session.execute(text(f"""
         SELECT COALESCE(NULLIF(b.churn_reason, ''), '(not set)') AS reason, count(*) AS total,
-               count(*) FILTER (WHERE b.stage = 'reactivated') AS reactivated
+               count(*) FILTER (WHERE {_BACK_SQL}) AS reactivated
         FROM {base}{where} GROUP BY 1 ORDER BY 2 DESC LIMIT 15"""), params).mappings().all()]
     by_owner = [{'owner_email': r['owner_email'], 'owner_name': r['owner_name'], 'open': int(r['open']),
-                 'reactivated': int(r['reactivated']), 'due': int(r['due'])}
+                 'reactivated': int(r['reactivated']), 'paid': int(r['paid']), 'due': int(r['due'])}
                 for r in session.execute(text(f"""
         SELECT b.owner_email, max(b.assignee_name) AS owner_name,
                count(*) FILTER (WHERE {_OPEN_SQL}) AS open,
-               count(*) FILTER (WHERE b.stage = 'reactivated') AS reactivated,
+               count(*) FILTER (WHERE {_BACK_SQL}) AS reactivated,
+               count(*) FILTER (WHERE b.stage = 'paid') AS paid,
                count(*) FILTER (WHERE {_OPEN_SQL} AND b.next_follow_up_at < {_END_OF_TODAY}) AS due
         FROM {base}{where}{joiner}COALESCE(b.owner_email, '') <> ''
         GROUP BY b.owner_email ORDER BY 3 DESC, 4 DESC LIMIT 20"""), params).mappings().all()]
