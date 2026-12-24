@@ -11,6 +11,7 @@ from flask import current_app, g
 from services.seo_ping import ping_vendors
 from models.vendor import Vendor
 from services.demo_mode import demo_vendor_ids, not_demo_sql
+from services.opening_hours import day_key, open_state
 from models.document import Document
 from models.contactInfo import ContactInfo
 from models.physicalAddress import PhysicalAddress
@@ -1084,8 +1085,8 @@ class VendorService:
         try:
             vendors_data = []
             ist = ZoneInfo("Asia/Kolkata")
-            today_key = datetime.now(ist).strftime("%a").lower()[:3]
-            today_full = datetime.now(ist).strftime("%A").lower()
+            now_ist = datetime.now(ist)
+            today_key = day_key(now_ist.strftime("%a"))
 
             def _normalize_time(value):
                 if value is None:
@@ -1277,6 +1278,22 @@ class VendorService:
             # Step 4: Fetch payment methods for ALL vendors in ONE query (no N+1)
             payment_methods_map = VendorService.get_payment_methods_for_vendors(vendor_ids)
 
+            # Step 4.5: The titles each cafe offers and the weekdays it opens
+            games_map = {}
+            for vendor_id, name in (
+                db.session.query(VendorGame.vendor_id, Game.name)
+                .join(Game, Game.id == VendorGame.game_id)
+                .filter(VendorGame.vendor_id.in_(vendor_ids), VendorGame.is_available.isnot(False))
+                .distinct().order_by(VendorGame.vendor_id, Game.name)
+            ):
+                games_map.setdefault(vendor_id, []).append(name)
+            open_days_map = {}
+            for vendor_id, day in (
+                db.session.query(OpeningDay.vendor_id, OpeningDay.day)
+                .filter(OpeningDay.vendor_id.in_(vendor_ids), OpeningDay.is_open.is_(True))
+            ):
+                open_days_map.setdefault(vendor_id, set()).add(day_key(day))
+
             # Step 5: Combine all datasets
             for result in results:
                 sub_snapshot = subscription_map.get(result.vendor_id)
@@ -1284,19 +1301,20 @@ class VendorService:
                     continue
 
                 vendor_cfg = config_map.get(result.vendor_id, {})
-                cfg = (
-                    vendor_cfg.get(today_key)
-                    or vendor_cfg.get(today_full)
-                    or vendor_cfg.get(today_full[:3])
-                    or None
+
+                def _hours_for(day, vendor_cfg=vendor_cfg, result=result):
+                    cfg = vendor_cfg.get(day) or {}
+                    opens, closes = _normalize_time(cfg.get("open")), _normalize_time(cfg.get("close"))
+                    if opens and closes and opens == closes:
+                        opens, closes = "00:00:00", "24:00:00"
+                    return opens or _normalize_time(result.opening_time), closes or _normalize_time(result.closing_time)
+
+                opening_time, closing_time = _hours_for(today_key)
+                address_line = ", ".join(
+                    str(part).strip()
+                    for part in (result.addressLine1, result.addressLine2, result.state, result.pincode)
+                    if str(part or "").strip()
                 )
-                cfg_open_raw = cfg.get("open") if cfg else None
-                cfg_close_raw = cfg.get("close") if cfg else None
-                cfg_open_norm = _normalize_time(cfg_open_raw) if cfg else None
-                cfg_close_norm = _normalize_time(cfg_close_raw) if cfg else None
-                if cfg_open_norm and cfg_close_norm and cfg_open_norm == cfg_close_norm:
-                    cfg_open_norm = "00:00:00"
-                    cfg_close_norm = "24:00:00"
 
                 vendor_payment_methods = payment_methods_map.get(result.vendor_id, {
                     "pay_in_cafe": False,
@@ -1335,8 +1353,16 @@ class VendorService:
                         "longitude": result.longitude,
                         "latitude": result.latitude
                     },
-                    "opening_time": cfg_open_norm or _normalize_time(result.opening_time),
-                    "closing_time": cfg_close_norm or _normalize_time(result.closing_time),
+                    # The app's home list reads this one, its map and search read "address".
+                    "location": {
+                        "address": address_line,
+                        "latitude": result.latitude,
+                        "longitude": result.longitude,
+                    } if address_line else None,
+                    "games": games_map.get(result.vendor_id, []),
+                    "opening_time": opening_time,
+                    "closing_time": closing_time,
+                    **open_state(now_ist, _hours_for, open_days_map.get(result.vendor_id)),
                     "total_documents": result.total_documents,
                     "verified_documents": result.verified_documents,
                     "amenities": amenities_map.get(result.vendor_id, []),
