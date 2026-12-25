@@ -85,13 +85,14 @@ _SETTINGS_PREFIXES = (
     "/admin/payouts/settings", "/admin/whatsapp/config",
     "/admin/email/settings", "/admin/email/templates", "/admin/notification-context",
     "/admin/kiosk-releases", "/admin/tv-releases", "/admin/newsletters/send",
+    "/admin/organizers/settings",  # tournament fees and the e-sport list
     "/admin/mail/",  # system email templates (controllers/email_admin_controller.py)
 )
 # Finance runs payouts, invoices (and the invoice profile printed on them), cafe
 # subscriptions and the plans cafes buy. Payout settings stay with settings.write above
 # because they hold the RazorpayX keys.
 _MONEY_PREFIXES = ("/admin/payouts", "/admin/invoices", "/admin/settlements", "/admin/subscription-models")
-_MONEY_RE = re.compile(r"^/admin/vendors/\d+/subscriptions")
+_MONEY_RE = re.compile(r"^/admin/(vendors/\d+/subscriptions|organizers/(refunds/|\d+/payment-details$))")
 _VENDOR_RE = re.compile(r"^/admin/vendors/\d+/?$")
 # Clearing a cafe's bookings and transactions is as final as deboarding it.
 _DATA_RESET_RE = re.compile(r"^/admin/vendors/\d+/data-reset/?$")
