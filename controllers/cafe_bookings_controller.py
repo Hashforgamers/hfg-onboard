@@ -1,9 +1,10 @@
-"""Super admin > cafe > Bookings: list a cafe's bookings, change their time or station, discard them.
+"""Super admin > Bookings: find a booking at any cafe, change its time or station, discard it, and
+keep track of the refunds that still have to be sent.
 
 hfg-booking owns bookings (slots, refunds, passes, live updates to the cafe), so these
-routes forward to its /api/admin/cafes/* API with the shared SUPER_ADMIN_API_KEY, like
-cafe devices do with the dashboard service. Changes need cafes.write (see
-admin_auth.permission_for) and are written to the audit log by require_super_admin.
+routes forward to its /api/admin/* API with the shared SUPER_ADMIN_API_KEY, like
+cafe devices do with the dashboard service. Changes need cafes.write, refunds need money.write
+(see admin_auth.permission_for), and both are written to the audit log by require_super_admin.
 """
 import os
 
@@ -27,11 +28,11 @@ def _booking_url():
     return (os.getenv('BOOKING_SERVICE_URL') or 'https://hfg-booking.onrender.com').rstrip('/')
 
 
-def forward(method, vendor_id, path='', params=None, payload=None):
+def forward(method, path, params=None, payload=None):
     key = (os.getenv('SUPER_ADMIN_API_KEY') or '').strip()
     read = method == 'GET'
     try:
-        response = requests.request(method, f'{_booking_url()}/api/admin/cafes/{vendor_id}/bookings{path}', params=params, json=payload,
+        response = requests.request(method, f'{_booking_url()}/api/admin/{path}', params=params, json=payload,
                                     headers={'Content-Type': 'application/json', 'x-admin-key': key},
                                     timeout=READ_TIMEOUT if read else WRITE_TIMEOUT, allow_redirects=False)
     except requests.RequestException:
@@ -53,17 +54,45 @@ def forward(method, vendor_id, path='', params=None, payload=None):
     return jsonify(body), response.status_code
 
 
-def _change(method, vendor_id, path, fields):
+def _change(method, path, fields):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return _fail(400, 'Supply a JSON object')
-    return forward(method, vendor_id, path, payload=dict({k: data[k] for k in fields if k in data}, actor=_actor()))
+    return forward(method, path, payload=dict({k: data[k] for k in fields if k in data}, actor=_actor()))
+
+
+def _params(*names):
+    return {k: request.args[k][:80] for k in names if request.args.get(k)}
+
+
+@cafe_bookings_bp.route('/admin/bookings', methods=['GET'])
+@require_super_admin
+def search_bookings():
+    return forward('GET', 'bookings', params=_params('state', 'search', 'date', 'page'))
+
+
+@cafe_bookings_bp.route('/admin/booking-refunds', methods=['GET'])
+@require_super_admin
+def list_refunds():
+    return forward('GET', 'booking-refunds', params=_params('status', 'holder', 'search', 'page'))
+
+
+@cafe_bookings_bp.route('/admin/booking-refunds/<int:refund_id>/sent', methods=['POST'])
+@require_super_admin
+def refund_sent(refund_id):
+    return _change('POST', f'booking-refunds/{refund_id}/sent', ('reference',))
+
+
+@cafe_bookings_bp.route('/admin/booking-refunds/<int:refund_id>/reopen', methods=['POST'])
+@require_super_admin
+def refund_reopen(refund_id):
+    return _change('POST', f'booking-refunds/{refund_id}/reopen', ('reason',))
 
 
 @cafe_bookings_bp.route('/admin/vendors/<int:vendor_id>/bookings', methods=['GET'])
 @require_super_admin
 def list_bookings(vendor_id):
-    return forward('GET', vendor_id, params={k: request.args[k] for k in ('view', 'search', 'date', 'page') if request.args.get(k)})
+    return forward('GET', f'cafes/{vendor_id}/bookings', params=_params('view', 'search', 'date', 'page'))
 
 
 @cafe_bookings_bp.route('/admin/vendors/<int:vendor_id>/bookings/<int:booking_id>/options', methods=['GET'])
@@ -72,16 +101,16 @@ def booking_options(vendor_id, booking_id):
     params = {'refresh': '1'}  # skip the slot grid's short cache
     if request.args.get('date'):
         params['date'] = request.args['date']
-    return forward('GET', vendor_id, f'/{booking_id}/options', params=params)
+    return forward('GET', f'cafes/{vendor_id}/bookings/{booking_id}/options', params=params)
 
 
 @cafe_bookings_bp.route('/admin/vendors/<int:vendor_id>/bookings/<int:booking_id>', methods=['PATCH'])
 @require_super_admin
 def change_booking(vendor_id, booking_id):
-    return _change('PATCH', vendor_id, f'/{booking_id}', ('slot_id', 'date', 'console_id'))
+    return _change('PATCH', f'cafes/{vendor_id}/bookings/{booking_id}', ('slot_id', 'date', 'console_id'))
 
 
 @cafe_bookings_bp.route('/admin/vendors/<int:vendor_id>/bookings/discard', methods=['POST'])
 @require_super_admin
 def discard_bookings(vendor_id):
-    return _change('POST', vendor_id, '/discard', ('booking_ids', 'refund', 'reason'))
+    return _change('POST', f'cafes/{vendor_id}/bookings/discard', ('booking_ids', 'refund', 'reason'))

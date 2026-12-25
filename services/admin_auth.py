@@ -91,7 +91,8 @@ _SETTINGS_PREFIXES = (
 # Finance runs payouts, invoices (and the invoice profile printed on them), cafe
 # subscriptions and the plans cafes buy. Payout settings stay with settings.write above
 # because they hold the RazorpayX keys.
-_MONEY_PREFIXES = ("/admin/payouts", "/admin/invoices", "/admin/settlements", "/admin/subscription-models")
+_MONEY_PREFIXES = ("/admin/payouts", "/admin/invoices", "/admin/settlements", "/admin/subscription-models",
+                   "/admin/booking-refunds")
 _MONEY_RE = re.compile(r"^/admin/(vendors/\d+/subscriptions|organizers/(refunds/|\d+/payment-details$))")
 _VENDOR_RE = re.compile(r"^/admin/vendors/\d+/?$")
 # Clearing a cafe's bookings and transactions is as final as deboarding it.
@@ -409,6 +410,9 @@ _TARGET_RES = (
     (re.compile(r"^/admin/vendors/(\d+)"), "vendor"),
     (re.compile(r"^/admin/payouts/(\d+)"), "payout"),
     (re.compile(r"^/admin/invoices/(\d+)"), "invoice"),
+    (re.compile(r"^/admin/booking-refunds/(\d+)"), "booking_refund"),
+    (re.compile(r"^/admin/organizers/(\d+)"), "host"),
+    (re.compile(r"^/admin/organizers/tournaments/([0-9a-f-]{36})"), "tournament"),
     (re.compile(r"^/admin/followups/(\d+)"), "followup"),
     (re.compile(r"^/admin/onboarding-leads/(\d+)"), "lead"),
     (re.compile(r"^/admin/winback/(\d+)"), "vendor"),

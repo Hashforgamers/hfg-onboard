@@ -46,8 +46,14 @@ def test_forwards_known_calls_with_the_actor(client, http):
     for method, path in (('post', ''), ('patch', '/7'), ('delete', '/7'), ('post', '/7/team'), ('delete', '/7/team/3'),
                          ('get', '/tournaments'), ('get', '/money'), ('get', '/disputes'), ('post', f'/disputes/{EVENT}'),
                          ('patch', '/settings'), ('put', '/7/payment-details'), ('post', f'/refunds/{EVENT}'),
-                         ('post', f'/7/documents/{EVENT}'), ('post', f'/7/documents/{EVENT}/open'), ('post', f'/7/tournaments/{EVENT}/cancel')):
+                         ('post', f'/7/documents/{EVENT}'), ('post', f'/7/documents/{EVENT}/open'), ('post', f'/7/tournaments/{EVENT}/cancel'),
+                         ('get', f'/tournaments/{EVENT}'), ('post', f'/tournaments/{EVENT}/cancel'), ('post', f'/tournaments/{EVENT}/visibility')):
         assert getattr(client, method)('/api/admin/organizers' + path, json={}, headers=H).status_code == 200, path
+
+
+def test_tournament_filters_are_forwarded(client, http):
+    client.get('/api/admin/organizers/tournaments?page=2&run_by=cafe&prize=overdue&status=ongoing&q=cup&x=1', headers=H)
+    assert http.request.call_args.kwargs['params'] == {'page': '2', 'run_by': 'cafe', 'prize': 'overdue', 'status': 'ongoing', 'q': 'cup'}
 
 
 def test_refuses_everything_else(client, http):
