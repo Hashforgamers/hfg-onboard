@@ -1,4 +1,5 @@
-"""Super admin > Tournament hosts: onboard, verify and manage esports organizers.
+"""Super admin > Tournament hosts: onboard, verify and manage esports organizers, and
+every tournament on Hash, run by a host or by a cafe.
 
 hfg-dashboard-service owns organizers and their tournaments, so these routes forward to its /api/admin/organizers API
 with the shared SUPER_ADMIN_API_KEY, like the delay strike rules. require_super_admin checks the member's role (money
@@ -21,6 +22,8 @@ _UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 ROUTES = [(re.compile(pattern + r'\Z'), methods) for pattern, methods in (
     (r'', {'GET', 'POST'}),
     (r'tournaments|money|disputes', {'GET'}),
+    (rf'tournaments/{_UUID}', {'GET'}),
+    (rf'tournaments/{_UUID}/(?:cancel|visibility)', {'POST'}),
     (r'settings', {'GET', 'PATCH'}),
     (rf'(?:disputes|refunds)/{_UUID}', {'POST'}),
     (r'\d{1,18}', {'GET', 'PATCH', 'DELETE'}),
@@ -53,7 +56,7 @@ def organizers(path):
         if not isinstance(payload, dict):
             return _fail(400, 'Supply a JSON object')
         payload = {**payload, 'actor': _actor()}
-    params = {k: request.args[k][:80] for k in ('status', 'q') if request.args.get(k)}
+    params = {k: request.args[k][:80] for k in ('status', 'q', 'page', 'run_by', 'prize') if request.args.get(k)}
     try:
         response = requests.request(
             request.method, f"{_dashboard_url()}/api/admin/organizers{'/' + path if path else ''}", json=payload,

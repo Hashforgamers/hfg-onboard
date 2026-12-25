@@ -87,3 +87,24 @@ def test_roles():
         write = admin_auth.permission_for(method, path)
         assert [r for r in ('owner', 'admin', 'operations', 'finance', 'viewer') if admin_auth.can(r, write)] == ['owner', 'admin', 'operations']
     assert admin_auth.permission_for('GET', '/admin/vendors/7/bookings') is None
+
+
+def test_bookings_of_every_cafe_and_refunds(client, http):
+    base = 'https://booking.invalid/api/admin/'
+    for path in ('bookings', 'booking-refunds'):
+        assert client.get(f'/api/admin/{path}').status_code == 401
+    assert client.post('/api/admin/booking-refunds/9/sent', json={'reference': 'rfnd_1'}).status_code == 401
+    http.request.assert_not_called()
+    respond(http, 200, {'success': True})
+    client.get('/api/admin/bookings?date=2026-12-24&state=active&junk=1', headers=H)
+    assert http.request.call_args.args == ('GET', base + 'bookings') and http.request.call_args.kwargs['params'] == {'date': '2026-12-24', 'state': 'active'}
+    client.get('/api/admin/booking-refunds?holder=cafe&status=sent', headers=H)
+    assert http.request.call_args.kwargs['params'] == {'holder': 'cafe', 'status': 'sent'}
+    client.post('/api/admin/booking-refunds/9/sent', json={'reference': 'rfnd_1', 'actor': 'forged', 'amount': 1}, headers=H)
+    assert http.request.call_args.args == ('POST', base + 'booking-refunds/9/sent')
+    assert http.request.call_args.kwargs['json'] == {'reference': 'rfnd_1', 'actor': 'Asha'}
+    client.post('/api/admin/booking-refunds/9/reopen', json={'reason': 'Bounced'}, headers=H)
+    assert http.request.call_args.kwargs['json'] == {'reason': 'Bounced', 'actor': 'Asha'}
+    assert admin_auth.permission_for('POST', '/admin/booking-refunds/9/sent') == 'money.write'
+    assert admin_auth.permission_for('GET', '/admin/booking-refunds') is None
+    assert not admin_auth.can('operations', 'money.write') and admin_auth.can('finance', 'money.write')
