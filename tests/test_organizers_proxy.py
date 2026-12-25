@@ -44,7 +44,9 @@ def test_forwards_known_calls_with_the_actor(client, http):
     client.post('/api/admin/organizers/7/decision', json={'action': 'verify', 'actor': 'faked'}, headers={**H, 'x-admin-user': 'Asha'})
     assert http.request.call_args.kwargs['json'] == {'action': 'verify', 'actor': 'Asha'}
     for method, path in (('post', ''), ('patch', '/7'), ('delete', '/7'), ('post', '/7/team'), ('delete', '/7/team/3'),
-                         ('get', '/tournaments'), ('post', f'/7/tournaments/{EVENT}/cancel')):
+                         ('get', '/tournaments'), ('get', '/money'), ('get', '/disputes'), ('post', f'/disputes/{EVENT}'),
+                         ('patch', '/settings'), ('put', '/7/payment-details'), ('post', f'/refunds/{EVENT}'),
+                         ('post', f'/7/documents/{EVENT}'), ('post', f'/7/documents/{EVENT}/open'), ('post', f'/7/tournaments/{EVENT}/cancel')):
         assert getattr(client, method)('/api/admin/organizers' + path, json={}, headers=H).status_code == 200, path
 
 
@@ -62,7 +64,7 @@ def test_errors_are_readable(client, http):
     r = reply(409, {'success': False, 'message': 'Suspend it instead.', 'code': 'has_tournaments'})
     assert r.status_code == 409 and r.json['message'] == 'Suspend it instead.' and r.json['code'] == 'has_tournaments'
     assert reply(401, {'message': 'x'}).status_code == 503
-    assert reply(500, {'message': 'trace'}).json['message'].endswith('(sql/20261227_esports_organizers.sql).')
+    assert reply(500, {'message': 'trace'}).json['message'].endswith('(sql/20261228_host_platform.sql).')
     http.request.side_effect = requests.Timeout()
     assert client.get('/api/admin/organizers', headers=H).status_code == 503
 
@@ -71,4 +73,8 @@ def test_roles():
     for method in ('POST', 'PATCH', 'DELETE'):
         assert admin_auth.permission_for(method, '/admin/organizers/7') == 'cafes.write'
     assert admin_auth.permission_for('GET', '/admin/organizers') is None
+    assert admin_auth.permission_for('PATCH', '/admin/organizers/settings') == 'settings.write'
+    assert admin_auth.permission_for('PUT', '/admin/organizers/7/payment-details') == 'money.write'
+    assert admin_auth.permission_for('POST', f'/admin/organizers/refunds/{EVENT}') == 'money.write'
+    assert admin_auth.permission_for('POST', f'/admin/organizers/7/documents/{EVENT}/open') == 'cafes.write'
     assert not admin_auth.can('viewer', 'cafes.write') and admin_auth.can('operations', 'cafes.write')

@@ -1,8 +1,8 @@
 """Super admin > Tournament hosts: onboard, verify and manage esports organizers.
 
 hfg-dashboard-service owns organizers and their tournaments, so these routes forward to its /api/admin/organizers API
-with the shared SUPER_ADMIN_API_KEY, like the delay strike rules. require_super_admin checks the member's role (every
-change needs cafes.write) and writes the audit log; the member's name is passed on as ``actor``.
+with the shared SUPER_ADMIN_API_KEY, like the delay strike rules. require_super_admin checks the member's role (money
+changes need money.write, settings need settings.write, the rest cafes.write) and writes the audit log; the member's name is passed on as ``actor``.
 """
 import os
 import re
@@ -20,11 +20,15 @@ _UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 # The only calls that may be forwarded.
 ROUTES = [(re.compile(pattern + r'\Z'), methods) for pattern, methods in (
     (r'', {'GET', 'POST'}),
-    (r'tournaments', {'GET'}),
+    (r'tournaments|money|disputes', {'GET'}),
+    (r'settings', {'GET', 'PATCH'}),
+    (rf'(?:disputes|refunds)/{_UUID}', {'POST'}),
     (r'\d{1,18}', {'GET', 'PATCH', 'DELETE'}),
     (r'\d{1,18}/decision', {'POST'}),
     (r'\d{1,18}/team', {'POST'}),
     (r'\d{1,18}/team/\d{1,18}', {'PATCH', 'DELETE'}),
+    (rf'\d{{1,18}}/documents/{_UUID}(?:/open)?', {'POST'}),
+    (r'\d{1,18}/payment-details', {'PUT'}),
     (rf'\d{{1,18}}/tournaments/{_UUID}/(?:cancel|visibility)', {'POST'}),
 )]
 
@@ -34,7 +38,7 @@ def _fail(status, message):
 
 
 @organizers_bp.route('/admin/organizers', defaults={'path': ''}, methods=['GET', 'POST'])
-@organizers_bp.route('/admin/organizers/<path:path>', methods=['GET', 'POST', 'PATCH', 'DELETE'])
+@organizers_bp.route('/admin/organizers/<path:path>', methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
 @require_super_admin
 def organizers(path):
     if not any(pattern.match(path) and request.method in methods for pattern, methods in ROUTES):
@@ -44,7 +48,7 @@ def organizers(path):
         return _fail(503, 'Tournament hosts are not configured: set SUPER_ADMIN_API_KEY on the onboarding and dashboard '
                           'services to the same value.')
     payload = None
-    if request.method in {'POST', 'PATCH'}:
+    if request.method in {'POST', 'PUT', 'PATCH'}:
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return _fail(400, 'Supply a JSON object')
@@ -66,7 +70,7 @@ def organizers(path):
     if not isinstance(body, dict) or response.status_code >= 500 or 300 <= response.status_code < 400 or (
             response.status_code == 404 and path in ('', 'tournaments')):
         return _fail(502, 'Tournament hosts need the latest dashboard service deploy and its SQL migration '
-                          '(sql/20261227_esports_organizers.sql).')
+                          '(sql/20261228_host_platform.sql).')
     if response.status_code >= 400:
         message = body.get('message')
         return jsonify(success=False, message=message if isinstance(message, str) else 'Request was rejected.',
