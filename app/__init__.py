@@ -26,6 +26,7 @@ from controllers.cafe_bookings_controller import cafe_bookings_bp
 from controllers.cafe_devices_controller import cafe_devices_bp
 from controllers.subscription_schedule_controller import subscription_schedule_bp
 from controllers.tv_releases_controller import tv_releases_bp
+from controllers.organizers_controller import organizers_bp
 
 
 def _is_insecure_secret(value: str, placeholders: set[str]) -> bool:
@@ -95,6 +96,7 @@ def create_app():
     app.register_blueprint(cafe_devices_bp, url_prefix='/api')
     app.register_blueprint(subscription_schedule_bp, url_prefix='/api')
     app.register_blueprint(tv_releases_bp, url_prefix='/api')
+    app.register_blueprint(organizers_bp, url_prefix='/api')
 
     # Configure logging
     debug_mode = os.getenv("DEBUG_MODE", "false").lower() == "true"
