@@ -1293,6 +1293,10 @@ class VendorService:
             ):
                 open_days_map.setdefault(vendor_id, set()).add(day_key(day))
 
+            # Step 4.6: The cafe's own words and social accounts
+            from services.cafe_public_profile import public_profiles
+            profiles_map = public_profiles(vendor_ids)
+
             # Step 5: Combine all datasets
             for result in results:
                 sub_snapshot = subscription_map.get(result.vendor_id)
@@ -1359,6 +1363,8 @@ class VendorService:
                         "longitude": result.longitude,
                     } if address_line else None,
                     "games": games_map.get(result.vendor_id, []),
+                    "about": (profiles_map.get(result.vendor_id) or {}).get("about", ""),
+                    "social_links": (profiles_map.get(result.vendor_id) or {}).get("social_links", {}),
                     "opening_time": opening_time,
                     "closing_time": closing_time,
                     **open_state(now_ist, _hours_for, open_days_map.get(result.vendor_id)),
