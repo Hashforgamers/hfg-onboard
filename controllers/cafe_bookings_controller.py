@@ -13,6 +13,7 @@ from flask import Blueprint, jsonify, request
 
 from controllers.delay_strikes_controller import _actor
 from controllers.super_admin_controller import require_super_admin
+from services.circuit import circuit
 
 cafe_bookings_bp = Blueprint('cafe_bookings', __name__)
 
@@ -32,9 +33,10 @@ def forward(method, path, params=None, payload=None):
     key = (os.getenv('SUPER_ADMIN_API_KEY') or '').strip()
     read = method == 'GET'
     try:
-        response = requests.request(method, f'{_booking_url()}/api/admin/{path}', params=params, json=payload,
-                                    headers={'Content-Type': 'application/json', 'x-admin-key': key},
-                                    timeout=READ_TIMEOUT if read else WRITE_TIMEOUT, allow_redirects=False)
+        with circuit(_booking_url()):
+            response = requests.request(method, f'{_booking_url()}/api/admin/{path}', params=params, json=payload,
+                                        headers={'Content-Type': 'application/json', 'x-admin-key': key},
+                                        timeout=READ_TIMEOUT if read else WRITE_TIMEOUT, allow_redirects=False)
     except requests.RequestException:
         return _fail(503, 'Cannot reach the booking service. Try again in a minute.' if read else
                      'The booking service did not answer. Refresh the list to see if the change was saved before you retry.')

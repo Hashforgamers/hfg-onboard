@@ -12,6 +12,7 @@ from typing import Any, Optional, Dict, List
 import requests
 from flask import current_app
 from flask_mail import Message
+from services.circuit import circuit
 from services.document_files import preview_kind
 from services.hash_mail import render as render_email, send_template
 from sqlalchemy import String, and_, bindparam, case, cast, func, inspect, literal_column, or_, text
@@ -439,7 +440,7 @@ class SuperAdminService:
         for row in rows:
             vid = int(row.parent_id)
             raw = row.password or ""
-            is_hashed = raw.startswith("pbkdf2:") or raw.startswith("scrypt:")
+            is_hashed = raw.startswith(("pbkdf2:", "scrypt:", "$argon2"))
             mapped[vid] = {
                 "has_password": bool(raw),
                 "is_hashed": bool(is_hashed),
@@ -841,7 +842,8 @@ class SuperAdminService:
     def _dashboard_subscription_status(vendor_id: int):
         url = f"{SuperAdminService._dashboard_service_url()}/api/vendors/{vendor_id}/subscription/status"
         try:
-            response = requests.get(url, headers=SuperAdminService._admin_proxy_headers(), timeout=8)
+            with circuit(url):
+                response = requests.get(url, headers=SuperAdminService._admin_proxy_headers(), timeout=8)
         except requests.RequestException as exc:
             current_app.logger.warning("Dashboard subscription status unavailable for vendor %s: %s", vendor_id, exc)
             return None
@@ -864,7 +866,8 @@ class SuperAdminService:
         status_payload = SuperAdminService._dashboard_subscription_status(vendor_id)
         url = f"{SuperAdminService._dashboard_service_url()}/api/vendors/{vendor_id}/subscription/history"
         try:
-            response = requests.get(url, headers=SuperAdminService._admin_proxy_headers(), timeout=8)
+            with circuit(url):
+                response = requests.get(url, headers=SuperAdminService._admin_proxy_headers(), timeout=8)
         except requests.RequestException as exc:
             current_app.logger.warning("Dashboard subscription history unavailable for vendor %s: %s", vendor_id, exc)
             return None
@@ -1407,7 +1410,7 @@ class SuperAdminService:
         pin = VendorPin.query.filter_by(vendor_id=vendor_id).first()
         password_row = PasswordManager.query.filter_by(parent_type="vendor", parent_id=vendor_id).first()
         password_val = (password_row.password or "") if password_row else ""
-        is_hashed = password_val.startswith("pbkdf2:") or password_val.startswith("scrypt:")
+        is_hashed = password_val.startswith(("pbkdf2:", "scrypt:", "$argon2"))
 
         team_access = SuperAdminService.get_team_access(vendor_id)
         subscriptions = SuperAdminService.list_vendor_subscriptions(vendor_id)
@@ -2078,7 +2081,8 @@ class SuperAdminService:
 
         url = f"{SuperAdminService._dashboard_service_url()}/api/vendors/{vendor_id}/subscription"
         try:
-            response = requests.get(url, headers=SuperAdminService._admin_proxy_headers(), timeout=10)
+            with circuit(url):
+                response = requests.get(url, headers=SuperAdminService._admin_proxy_headers(), timeout=10)
             if response.status_code >= 400:
                 return False
             payload = response.json() if response.content else {}

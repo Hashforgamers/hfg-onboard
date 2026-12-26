@@ -805,8 +805,7 @@ class VendorService:
         # If password is hashed (existing account), don't send hashed value over email.
         password_to_email = password
         if isinstance(password_to_email, str) and (
-            password_to_email.startswith("pbkdf2:") or
-            password_to_email.startswith("scrypt:")
+            password_to_email.startswith(("pbkdf2:", "scrypt:", "$argon2"))
         ):
             password_to_email = None
 

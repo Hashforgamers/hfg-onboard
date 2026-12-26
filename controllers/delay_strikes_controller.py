@@ -14,6 +14,7 @@ import requests
 from flask import Blueprint, jsonify, request
 
 from controllers.super_admin_controller import current_admin, require_super_admin
+from services.circuit import circuit
 
 delay_strikes_bp = Blueprint('delay_strikes', __name__)
 
@@ -37,9 +38,10 @@ def forward(method, path, payload=None, params=None):
     if not key:
         return 503, {'success': False, 'message': 'Delay strikes are not configured: set SUPER_ADMIN_API_KEY on the onboarding and dashboard services to the same value.'}
     try:
-        response = requests.request(method, f'{_dashboard_url()}/api/admin/delay-strikes{path}', json=payload,
-                                    params=params, headers={'Content-Type': 'application/json', 'x-admin-key': key},
-                                    timeout=TIMEOUT, allow_redirects=False)
+        with circuit(_dashboard_url()):
+            response = requests.request(method, f'{_dashboard_url()}/api/admin/delay-strikes{path}', json=payload,
+                                        params=params, headers={'Content-Type': 'application/json', 'x-admin-key': key},
+                                        timeout=TIMEOUT, allow_redirects=False)
     except requests.RequestException:
         return 503, {'success': False, 'message': 'Cannot reach the dashboard service. Check DASHBOARD_SERVICE_URL and service health, then retry.'}
     if response.status_code in (401, 403):
