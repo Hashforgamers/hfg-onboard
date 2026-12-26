@@ -1480,6 +1480,7 @@ def verify_documents():
     return jsonify(response), status_code
 
 @vendor_bp.route('/vendor/dashboard', methods=['GET'])
+@require_super_admin
 def get_vendor_dashboard():
     """
     API to retrieve all vendors with their statuses and relevant information for the salesperson dashboard.

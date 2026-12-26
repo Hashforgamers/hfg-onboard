@@ -28,7 +28,7 @@ from controllers.subscription_schedule_controller import subscription_schedule_b
 from controllers.tv_releases_controller import tv_releases_bp
 from controllers.organizers_controller import organizers_bp
 from services.observability import install_observability
-from services.vendor_route_guard import install_vendor_route_guard
+from services.vendor_route_guard import ALWAYS, install_vendor_route_guard
 
 
 def _is_insecure_secret(value: str, placeholders: set[str]) -> bool:
@@ -199,7 +199,8 @@ def create_app():
     install_vendor_route_guard(app, (
         (('POST',), r'^/api/vendor/(?P<vendor>\d+)/(add-image|extendSlotWindow)$'),
         (('DELETE',), r'^/api/vendor/(?P<vendor>\d+)/delete-image/\d+$'),
-        (('GET',), r'^/api/vendor/(?P<vendor>\d+)/documents$'),
+        (('GET',), r'^/api/vendor/(?P<vendor>\d+)/(documents|dashboard)$', ALWAYS),
+        (('GET',), r'^/api/vendors/(?P<vendor>\d+)/orders$'),
         (('POST',), r'^/api/upload-photos/(?P<vendor>\d+)$'),
         (('POST', 'DELETE'), r'^/api/vendors/(?P<vendor>\d+)/supported-games$'),
     ), allow=has_admin_key)
