@@ -83,6 +83,19 @@ def test_the_list_has_what_the_apps_home_page_reads(db):
     assert one["games"] == ["FC 26", "Valorant"]
     assert (one["opening_time"], one["closing_time"], one["closed_today"]) == ("10:00:00", "22:00:00", False)
     assert isinstance(one["open_now"], bool)
+    # Before the cafe_public_profiles migration the new fields are there but empty.
+    assert (one["about"], one["social_links"]) == ("", {})
     # The shipped app hides cafes when these exist, so they stay out of the list.
     assert "is_open" not in one and "shop_open" not in one
     assert two["location"] is None and two["games"] == [] and two["closed_today"] is True and two["open_now"] is False
+
+    run("""CREATE TABLE cafe_public_profiles(vendor_id integer PRIMARY KEY, about varchar(400) NOT NULL DEFAULT '',
+        social_links jsonb NOT NULL DEFAULT '{}')""")
+    run("""INSERT INTO cafe_public_profiles VALUES(1, 'RTX PCs', '{"instagram":"https://www.instagram.com/one","x":"javascript:1","other":"https://a.b"}')""")
+    run("CREATE TABLE IF NOT EXISTS website(id serial PRIMARY KEY, vendor_id integer, url text)")
+    run("INSERT INTO website(vendor_id, url) VALUES(1,'arenaone.in'),(2,'https://www.hashforgamers.com')")
+    db.session.commit()
+    one, two = VendorService.get_all_gaming_cafe(include_inactive=True)["vendors"]
+    assert one["about"] == "RTX PCs"
+    assert one["social_links"] == {"instagram": "https://www.instagram.com/one", "website": "https://arenaone.in"}
+    assert (two["about"], two["social_links"]) == ("", {})
