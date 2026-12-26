@@ -1258,6 +1258,7 @@ def get_branch_onboard_defaults():
 
 
 @vendor_bp.route('/deboard/<int:vendor_id>', methods=['DELETE'])
+@require_super_admin
 def deboard_vendor(vendor_id):
     current_app.logger.debug(f"Received deboarding request for vendor ID: {vendor_id}")
     try:

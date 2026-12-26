@@ -23,6 +23,11 @@ def _extract_admin_key():
     return request.headers.get("x-admin-key", "").strip()
 
 
+def has_admin_key():
+    expected = (os.getenv("SUPER_ADMIN_API_KEY") or "").strip()
+    return bool(expected) and hmac.compare_digest(_extract_admin_key().encode(), expected.encode())
+
+
 def _parse_bool(raw, default=False):
     if raw is None:
         return default

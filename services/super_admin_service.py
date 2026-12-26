@@ -439,7 +439,7 @@ class SuperAdminService:
         for row in rows:
             vid = int(row.parent_id)
             raw = row.password or ""
-            is_hashed = raw.startswith("pbkdf2:") or raw.startswith("scrypt:")
+            is_hashed = raw.startswith(("pbkdf2:", "scrypt:", "$argon2"))
             mapped[vid] = {
                 "has_password": bool(raw),
                 "is_hashed": bool(is_hashed),
@@ -1407,7 +1407,7 @@ class SuperAdminService:
         pin = VendorPin.query.filter_by(vendor_id=vendor_id).first()
         password_row = PasswordManager.query.filter_by(parent_type="vendor", parent_id=vendor_id).first()
         password_val = (password_row.password or "") if password_row else ""
-        is_hashed = password_val.startswith("pbkdf2:") or password_val.startswith("scrypt:")
+        is_hashed = password_val.startswith(("pbkdf2:", "scrypt:", "$argon2"))
 
         team_access = SuperAdminService.get_team_access(vendor_id)
         subscriptions = SuperAdminService.list_vendor_subscriptions(vendor_id)

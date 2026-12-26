@@ -12,26 +12,26 @@ services:
     ports:
       - "5052:5052"
     environment:
-      - DATABASE_URI=postgresql://neondb_owner:Od9UnVJ2Wvfr@ep-square-star-a8fg370g-pooler.eastus2.azure.neon.tech/neondb?sslmode=require&channel_binding=require
+      - DATABASE_URI=${DATABASE_URI:?Set DATABASE_URI in .env}
       - MAIL_SERVER=mail.smtp2go.com
       - MAIL_PORT=2525
-      - MAIL_USERNAME=support@hashforgamers.co.in
-      - MAIL_PASSWORD=h3b:@yasDm
+      - MAIL_USERNAME=${MAIL_USERNAME:?Set MAIL_USERNAME in .env}
+      - MAIL_PASSWORD=${MAIL_PASSWORD:?Set MAIL_PASSWORD in .env}
       - MAIL_DEFAULT_SENDER=support@hashforgamers.co.in
       - MAIL_USE_TLS=true
       - MAIL_USE_SSL=false
-      - SECRET_KEY=your_secret_key
+      - SECRET_KEY=${SECRET_KEY:?Set SECRET_KEY in .env}
       - GOOGLE_DRIVE_FOLDER_ID=16muxbG0nfp6PEjdJ-u1lwrZASpoW82b3
       - GOOGLE_APPLICATION_CREDENTIALS=/code/credentials/google_service_account.json # Updated path
       - DEBUG_MODE=true
 
       # *** NEW: Replace these with your actual Cloudinary credentials ***
-      - CLOUDINARY_CLOUD_NAME=dxjjigepf
-      - CLOUDINARY_API_KEY=181315914336585
-      - CLOUDINARY_API_SECRET=DpUMsRVIpXZ4P3pu63cb-jJGwXA
+      - CLOUDINARY_CLOUD_NAME=${CLOUDINARY_CLOUD_NAME:?Set CLOUDINARY_CLOUD_NAME in .env}
+      - CLOUDINARY_API_KEY=${CLOUDINARY_API_KEY:?Set CLOUDINARY_API_KEY in .env}
+      - CLOUDINARY_API_SECRET=${CLOUDINARY_API_SECRET:?Set CLOUDINARY_API_SECRET in .env}
 
         # Redis Configuration (External)
-      - REDIS_URL=rediss://red-d0hpfdidbo4c73dicadg:pKfNIbBN5g1GkX9RKZxig4yE9bQBRhdu@singapore-keyvalue.render.com:6379
+      - REDIS_URL=${REDIS_URL:?Set REDIS_URL in .env}
       - REDIS_TLS_ENABLED=true
 
   # db:
@@ -48,7 +48,5 @@ services:
 # volumes:
 #   postgres_data:
 
-#*** postgresql://neondb_owner:Od9UnVJ2Wvfr@ep-patient-sound-a8cq577j-pooler.eastus2.azure.neon.tech/neondb?sslmode=require
 
 # develop-2 branch db url
-#postgresql://neondb_owner:npg_tF14oULHzflV@ep-divine-bird-a8m81vvk-pooler.eastus2.azure.neon.tech/neondb?sslmode=require&channel_binding=require

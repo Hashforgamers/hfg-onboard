@@ -11,7 +11,7 @@ from werkzeug.exceptions import HTTPException
 from .config import Config
 from db.extensions import db, migrate, mail, redis_client
 from controllers.controllers import vendor_bp
-from controllers.super_admin_controller import super_admin_bp
+from controllers.super_admin_controller import has_admin_key, super_admin_bp
 from controllers.email_admin_controller import email_admin_bp
 from controllers.vendor_games import vendor_games_bp
 from controllers.collaborator_controller import collaborator_bp
@@ -27,6 +27,8 @@ from controllers.cafe_devices_controller import cafe_devices_bp
 from controllers.subscription_schedule_controller import subscription_schedule_bp
 from controllers.tv_releases_controller import tv_releases_bp
 from controllers.organizers_controller import organizers_bp
+from services.observability import install_observability
+from services.vendor_route_guard import install_vendor_route_guard
 
 
 def _is_insecure_secret(value: str, placeholders: set[str]) -> bool:
@@ -193,5 +195,14 @@ def create_app():
                 'message': str(e),
                 'timestamp': time.time()
             }, 500
-    
+
+    install_vendor_route_guard(app, (
+        (('POST',), r'^/api/vendor/(?P<vendor>\d+)/(add-image|extendSlotWindow)$'),
+        (('DELETE',), r'^/api/vendor/(?P<vendor>\d+)/delete-image/\d+$'),
+        (('GET',), r'^/api/vendor/(?P<vendor>\d+)/documents$'),
+        (('POST',), r'^/api/upload-photos/(?P<vendor>\d+)$'),
+        (('POST', 'DELETE'), r'^/api/vendors/(?P<vendor>\d+)/supported-games$'),
+    ), allow=has_admin_key)
+    install_observability(app, 'hfg-onboard', db)
+
     return app

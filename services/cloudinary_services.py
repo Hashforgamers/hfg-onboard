@@ -361,7 +361,7 @@ class CloudinaryGameImageService:
             }  
             # Make delete request
             url = f"https://api.cloudinary.com/v1_1/{cloud_name}/image/destroy"
-            response = requests.post(url, data=data)
+            response = requests.post(url, data=data, timeout=15)
             result = response.json()
         
             if result.get('result') in ['ok', 'not found']:
