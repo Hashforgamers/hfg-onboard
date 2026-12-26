@@ -13,6 +13,7 @@ from flask import Blueprint, jsonify, request
 
 from controllers.delay_strikes_controller import _actor, _dashboard_url
 from controllers.super_admin_controller import require_super_admin
+from services.circuit import circuit
 
 organizers_bp = Blueprint('organizers', __name__)
 
@@ -58,9 +59,10 @@ def organizers(path):
         payload = {**payload, 'actor': _actor()}
     params = {k: request.args[k][:80] for k in ('status', 'q', 'page', 'run_by', 'prize') if request.args.get(k)}
     try:
-        response = requests.request(
-            request.method, f"{_dashboard_url()}/api/admin/organizers{'/' + path if path else ''}", json=payload,
-            params=params or None, headers={'x-admin-key': key}, timeout=TIMEOUT, allow_redirects=False)
+        with circuit(_dashboard_url()):
+            response = requests.request(
+                request.method, f"{_dashboard_url()}/api/admin/organizers{'/' + path if path else ''}", json=payload,
+                params=params or None, headers={'x-admin-key': key}, timeout=TIMEOUT, allow_redirects=False)
     except requests.RequestException:
         return _fail(503, 'Cannot reach the dashboard service. Check DASHBOARD_SERVICE_URL and service health, then retry.')
     if response.status_code in (401, 403):

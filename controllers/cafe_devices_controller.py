@@ -13,6 +13,7 @@ from flask import Blueprint, jsonify, request
 
 from controllers.delay_strikes_controller import _actor, _dashboard_url
 from controllers.super_admin_controller import require_super_admin
+from services.circuit import circuit
 
 cafe_devices_bp = Blueprint('cafe_devices', __name__)
 
@@ -27,9 +28,10 @@ def _fail(status, message):
 def forward(method, path, payload=None, timeout=READ_TIMEOUT):
     key = (os.getenv('SUPER_ADMIN_API_KEY') or '').strip()
     try:
-        response = requests.request(method, f'{_dashboard_url()}/api/admin/devices{path}', json=payload,
-                                    headers={'Content-Type': 'application/json', 'x-admin-key': key},
-                                    timeout=timeout, allow_redirects=False)
+        with circuit(_dashboard_url()):
+            response = requests.request(method, f'{_dashboard_url()}/api/admin/devices{path}', json=payload,
+                                        headers={'Content-Type': 'application/json', 'x-admin-key': key},
+                                        timeout=timeout, allow_redirects=False)
     except requests.RequestException:
         return _fail(503, 'Cannot reach the dashboard service. Refresh the list to see what is still linked, then retry.')
     if response.status_code in (401, 403, 503):
