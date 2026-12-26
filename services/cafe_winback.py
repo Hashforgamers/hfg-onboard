@@ -966,7 +966,7 @@ def _context(vendor, actor, extra=None):
     actor = actor or {}
     ctx = {
         'owner_name': _first_name(vendor.owner_name),
-        'cafe_name': vendor.cafe_name or 'your cafe',
+        'cafe_name': vendor.public_name or 'your cafe',
         'dashboard_url': _dashboard_url(),
         'sender_name': actor.get('name') or 'The Hash For Gamers team',
         'sender_email': actor.get('email') if _EMAIL_RE.match(actor.get('email') or '') else '',

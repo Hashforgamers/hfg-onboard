@@ -544,7 +544,7 @@ def render(template: dict, values: dict) -> dict:
 
 def _vendor_values(s, vendor_id: int) -> dict:
     row = s.execute(text("""
-        SELECT v.id, v.cafe_name, v.owner_name, c.email AS contact_email, va.email AS account_email
+        SELECT v.id, COALESCE(NULLIF(TRIM(v.display_name), ''), v.cafe_name) AS cafe_name, v.owner_name, c.email AS contact_email, va.email AS account_email
         FROM vendors v
         LEFT JOIN contact_info c ON c.parent_id = v.id AND c.parent_type = 'vendor'
         LEFT JOIN vendor_accounts va ON va.id = v.account_id

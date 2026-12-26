@@ -45,7 +45,7 @@ class NotificationService:
                 "order_id": order.order_id,
                 "order_date": order.order_date.strftime('%d %b %Y, %H:%M') if order.order_date else "",
                 "order_status": str(order.status or "").capitalize(),
-                "cafe_name": vendor.cafe_name if vendor else "",
+                "cafe_name": vendor.public_name if vendor else "",
                 "cafe_owner": vendor.owner_name if vendor else "",
                 "cafe_email": vendor_email,
                 "cafe_phone": vendor_phone,

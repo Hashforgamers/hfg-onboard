@@ -49,6 +49,7 @@ class OTPService:
             vendor_data = db.session.query(
                 Vendor.id,
                 Vendor.cafe_name,
+                Vendor.display_name,
                 VendorAccount.email,
                 VendorAccount.name
             ).join(VendorAccount, Vendor.account_id == VendorAccount.id)\
@@ -65,7 +66,7 @@ class OTPService:
             
             vendor_email = vendor_data.email
             vendor_name = vendor_data.name or vendor_data.cafe_name or 'Vendor'
-            cafe_name = vendor_data.cafe_name or 'your cafe'
+            cafe_name = (vendor_data.display_name or '').strip() or vendor_data.cafe_name or 'your cafe'
             
             # Generate OTP
             otp = OTPService.generate_otp()

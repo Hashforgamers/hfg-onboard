@@ -1557,7 +1557,7 @@ class SuperAdminService:
                 if recipient:
                     send_template("vendor.document_review", [recipient], {
                         "owner_name": vendor.owner_name or vendor.cafe_name or "there",
-                        "cafe_name": vendor.cafe_name or "your cafe",
+                        "cafe_name": vendor.public_name or "your cafe",
                         "review_status": target_status.title(),
                         "review_status_lower": target_status.lower(),
                         "is_rejected": target_status == "rejected",
@@ -1787,7 +1787,7 @@ class SuperAdminService:
                 if recipient:
                     send_template("vendor.password_reset_by_admin", [recipient], {
                         "owner_name": vendor.owner_name or "there",
-                        "cafe_name": vendor.cafe_name or f"Cafe #{vendor_id}",
+                        "cafe_name": vendor.public_name or f"Cafe #{vendor_id}",
                         "login_email": recipient,
                         "temporary_password": password,
                         "dashboard_url": (os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com"),
@@ -1883,7 +1883,7 @@ class SuperAdminService:
 
         send_template("vendor.promotion_offer", [recipient], {
             "owner_name": vendor.owner_name or "there",
-            "cafe_name": vendor.cafe_name or f"Cafe #{vendor.id}",
+            "cafe_name": vendor.public_name or f"Cafe #{vendor.id}",
             "offer_name": offer_name,
             "claim_url": claim_url,
             "expires_at": expires_at.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC"),
@@ -1891,7 +1891,7 @@ class SuperAdminService:
             "dashboard_url": dashboard_url,
             "custom_message": custom_message or "",
         }, raise_errors=True)
-        subject = render_email("vendor.promotion_offer", {"offer_name": offer_name, "cafe_name": vendor.cafe_name}).subject
+        subject = render_email("vendor.promotion_offer", {"offer_name": offer_name, "cafe_name": vendor.public_name}).subject
 
         SuperAdminService._ensure_promotion_token_table()
         if SuperAdminService._has_table("vendor_promotion_tokens"):
@@ -2171,7 +2171,7 @@ class SuperAdminService:
             targets.append(
                 {
                     "vendor_id": int(vendor.id),
-                    "cafe_name": str(vendor.cafe_name or f"Cafe #{vendor.id}"),
+                    "cafe_name": str(vendor.public_name or f"Cafe #{vendor.id}"),
                     "owner_name": str(vendor.owner_name or "Partner"),
                     "recipient": recipient,
                 }
@@ -2357,11 +2357,11 @@ class SuperAdminService:
         try:
             send_template("vendor.info_request", [recipient], {
                 "owner_name": vendor.owner_name or "there",
-                "cafe_name": vendor.cafe_name or "your cafe",
+                "cafe_name": vendor.public_name or "your cafe",
                 "request_message": requested_message,
                 "dashboard_url": (os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com"),
             }, raise_errors=True)
-            subject = render_email("vendor.info_request", {"cafe_name": vendor.cafe_name or "your cafe"}).subject
+            subject = render_email("vendor.info_request", {"cafe_name": vendor.public_name or "your cafe"}).subject
         except Exception as exc:
             current_app.logger.warning("Document information request email failed vendor_id=%s err=%s", vendor_id, exc)
             return False, "Unable to send the information request email", None
@@ -2390,7 +2390,7 @@ class SuperAdminService:
         subscription_url = f"{dashboard_url}/subscription"
         send_template("vendor.deactivation_notice", [recipient], {
             "owner_name": vendor.owner_name or "there",
-            "cafe_name": vendor.cafe_name or f"Cafe #{vendor.id}",
+            "cafe_name": vendor.public_name or f"Cafe #{vendor.id}",
             "reason": reason_text,
             "losses": losses,
             "subscription_url": subscription_url,
@@ -2420,7 +2420,7 @@ class SuperAdminService:
         return True, "Deactivation notice sent", {
             "vendor_id": int(vendor_id),
             "sent_to": recipient,
-            "mail_subject": render_email("vendor.deactivation_notice", {"cafe_name": vendor.cafe_name or f"Cafe #{vendor.id}"}).subject,
+            "mail_subject": render_email("vendor.deactivation_notice", {"cafe_name": vendor.public_name or f"Cafe #{vendor.id}"}).subject,
             "html_enabled": True,
             **summary,
         }

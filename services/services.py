@@ -2223,7 +2223,7 @@ class VendorService:
         dashboard_url = (os.getenv("SELF_ONBOARD_DASHBOARD_URL") or os.getenv("HASH_DASHBOARD_URL") or "https://dashboard.hashforgamers.com").rstrip("/")
         return {
             "owner_name": vendor.owner_name or "there",
-            "cafe_name": vendor.cafe_name or "your cafe",
+            "cafe_name": vendor.public_name or "your cafe",
             "vendor_id": vendor.id,
             "login_email": email,
             "password": password or "",
@@ -2283,7 +2283,7 @@ class VendorService:
             raise ValueError(f"No email address found for vendor {vendor_id}")
 
         owner_name = vendor.owner_name or "Vendor"
-        cafe_name  = vendor.cafe_name  or f"Vendor #{vendor_id}"
+        cafe_name  = vendor.public_name or f"Vendor #{vendor_id}"
 
         send_template("vendor.removal_notice", [email], {
             "owner_name": owner_name,
