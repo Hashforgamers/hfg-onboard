@@ -93,7 +93,7 @@ _SETTINGS_PREFIXES = (
 # because they hold the RazorpayX keys.
 _MONEY_PREFIXES = ("/admin/payouts", "/admin/invoices", "/admin/settlements", "/admin/subscription-models",
                    "/admin/booking-refunds")
-_MONEY_RE = re.compile(r"^/admin/(vendors/\d+/subscriptions|organizers/(refunds/|\d+/payment-details$))")
+_MONEY_RE = re.compile(r"^/admin/(vendors/\d+/(subscriptions|whatsapp-credits$)|organizers/(refunds/|\d+/payment-details$))")
 _VENDOR_RE = re.compile(r"^/admin/vendors/\d+/?$")
 # Clearing a cafe's bookings and transactions is as final as deboarding it.
 _DATA_RESET_RE = re.compile(r"^/admin/vendors/\d+/data-reset/?$")
