@@ -108,3 +108,22 @@ def test_bookings_of_every_cafe_and_refunds(client, http):
     assert admin_auth.permission_for('POST', '/admin/booking-refunds/9/sent') == 'money.write'
     assert admin_auth.permission_for('GET', '/admin/booking-refunds') is None
     assert not admin_auth.can('operations', 'money.write') and admin_auth.can('finance', 'money.write')
+
+
+def test_whatsapp_credits(client, http):
+    url, upstream = '/api/admin/vendors/7/whatsapp-credits', 'https://booking.invalid/api/admin/cafes/7/whatsapp-credits'
+    assert client.get(url).status_code == client.post(url, json={'credits': 5}).status_code == 401
+    http.request.assert_not_called()
+    respond(http, 200, {'success': True, 'credits': 120})
+    assert client.get(url, headers=H).json['credits'] == 120
+    assert http.request.call_args.args == ('GET', upstream)
+    client.post(url, json={'credits': 50, 'idempotency_key': 'k', 'actor': 'forged'}, headers=H)
+    assert http.request.call_args.args == ('POST', upstream)
+    assert http.request.call_args.kwargs['json'] == {'credits': 50, 'idempotency_key': 'k', 'actor': 'Asha'}
+    assert admin_auth.audit_request.call_args.args[1:4] == ('POST', '/admin/vendors/7/whatsapp-credits', 200)
+    respond(http, 404, {})
+    assert client.get(url, headers=H).json['message'] == 'WhatsApp credits need the latest booking service deploy.'
+    write = admin_auth.permission_for('POST', '/admin/vendors/7/whatsapp-credits')
+    assert [r for r in admin_auth.ROLES if admin_auth.can(r, write)] == ['owner', 'admin', 'finance']
+    assert admin_auth.permission_for('GET', '/admin/vendors/7/whatsapp-credits') is None
+    assert admin_auth.permission_for('POST', '/admin/vendors/7/subscriptions/change') == 'money.write'
