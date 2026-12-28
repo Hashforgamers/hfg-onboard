@@ -165,7 +165,10 @@ def require_super_admin(fn):
             if not user:
                 return jsonify({"success": False, "code": "session_expired", "message": "Your session has ended. Sign in again."}), 401
             permission = admin_auth.permission_for(request.method, _api_path())
-            if not admin_auth.can(user["role"], permission):
+            if not admin_auth.in_areas(user, admin_auth.areas_for(request.method, _api_path())):
+                return jsonify({"success": False, "code": "area_forbidden",
+                                "message": "Your account doesn't cover this part of the console. Ask an owner to add it."}), 403
+            if not admin_auth.member_can(user, permission):
                 return jsonify({"success": False, "code": "forbidden",
                                 "message": f"Your role ({user['role_label']}) can't do this. Ask an owner or admin."}), 403
             g.admin_user = user

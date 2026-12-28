@@ -27,6 +27,7 @@ from controllers.cafe_devices_controller import cafe_devices_bp
 from controllers.subscription_schedule_controller import subscription_schedule_bp
 from controllers.tv_releases_controller import tv_releases_bp
 from controllers.organizers_controller import organizers_bp
+from controllers.live_controller import live_bp
 from services.observability import install_observability
 from services.vendor_route_guard import ALWAYS, install_vendor_route_guard
 
@@ -99,6 +100,7 @@ def create_app():
     app.register_blueprint(subscription_schedule_bp, url_prefix='/api')
     app.register_blueprint(tv_releases_bp, url_prefix='/api')
     app.register_blueprint(organizers_bp, url_prefix='/api')
+    app.register_blueprint(live_bp, url_prefix='/api')
 
     # Configure logging
     debug_mode = os.getenv("DEBUG_MODE", "false").lower() == "true"

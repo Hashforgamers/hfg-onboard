@@ -39,6 +39,19 @@ ROLE_PERMISSIONS = {
     "viewer": set(),
 }
 
+# The verticals of the console. A member either has all of them (areas is NULL) or only the
+# listed ones. The role says what someone may change, the areas say where.
+AREAS = ("cafes", "tournaments", "marketplace", "streaming", "platform")
+AREA_LABELS = {
+    "cafes": "Cafes and bookings",
+    "tournaments": "Tournaments",
+    "marketplace": "Marketplace",
+    "streaming": "Streaming",
+    "platform": "Platform",
+}
+# These reach across every vertical, so a member limited to some areas never has them.
+_WHOLE_COMPANY_PERMISSIONS = {"team.manage", "team.owners", "audit.read"}
+
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _tables_ready = False
 
@@ -71,6 +84,10 @@ def ensure_tables(session=None) -> None:
         if lines:
             s.execute(text("\n".join(lines)))
     s.execute(text("INSERT INTO admin_email_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING"))
+    # Checked first: ALTER TABLE waits for every open query on the table, even when there is nothing to add.
+    if not s.execute(text("""SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+                             AND table_name = 'admin_users' AND column_name = 'areas'""")).first():
+        s.execute(text("ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS areas TEXT[]"))
     s.commit()
     _tables_ready = True
 
@@ -86,13 +103,15 @@ _SETTINGS_PREFIXES = (
     "/admin/email/settings", "/admin/email/templates", "/admin/notification-context",
     "/admin/kiosk-releases", "/admin/tv-releases", "/admin/newsletters/send",
     "/admin/organizers/settings",  # tournament fees and the e-sport list
+    "/admin/live/settings",  # Hash Live rules
+    "/admin/app-offers",  # one press changes prices at many cafes
     "/admin/mail/",  # system email templates (controllers/email_admin_controller.py)
 )
 # Finance runs payouts, invoices (and the invoice profile printed on them), cafe
 # subscriptions and the plans cafes buy. Payout settings stay with settings.write above
 # because they hold the RazorpayX keys.
 _MONEY_PREFIXES = ("/admin/payouts", "/admin/invoices", "/admin/settlements", "/admin/subscription-models",
-                   "/admin/booking-refunds")
+                   "/admin/booking-refunds", "/admin/vouchers")
 _MONEY_RE = re.compile(r"^/admin/(vendors/\d+/(subscriptions|whatsapp-credits$)|organizers/(refunds/|\d+/payment-details$))")
 _VENDOR_RE = re.compile(r"^/admin/vendors/\d+/?$")
 # Clearing a cafe's bookings and transactions is as final as deboarding it.
@@ -135,10 +154,73 @@ def can(role: str, permission: Optional[str]) -> bool:
     return permission is None or permission in ROLE_PERMISSIONS.get(role, set())
 
 
+def member_can(user: dict, permission: Optional[str]) -> bool:
+    """Like can(), for a signed-in member: being limited to some areas removes a few permissions."""
+    return permission is None or permission in user["permissions"]
+
+
+# First match wins. Everything else under /admin (cafes, bookings, payouts, plans, analytics,
+# leads, follow-ups, the cafe summary) belongs to cafes.
+_AREA_PREFIXES = (
+    ("/admin/organizers", ("tournaments",)),
+    ("/admin/live", ("streaming",)),
+    ("/admin/whatsapp", ("platform",)),
+    ("/admin/newsletters", ("platform",)),
+    ("/admin/notification-context", ("platform",)),
+    ("/admin/kiosk-releases", ("platform",)),
+    ("/admin/tv-releases", ("platform",)),
+    ("/admin/mail", ("platform",)),
+    ("/admin/email/send", ("cafes",)),
+    ("/admin/email", ("platform",)),
+    ("/collaborators", ("marketplace",)),
+    ("/products", ("marketplace",)),
+)
+# Cafe screens also read the email templates and the emails sent to a cafe.
+_CAFE_EMAIL_READS = ("/admin/email/templates", "/admin/email/log", "/admin/email/settings")
+
+
+def areas_for(method: str, path: str) -> Optional[tuple]:
+    """The areas that open this request (any one is enough), or None when it isn't tied to one."""
+    path = "/" + path.strip("/")
+
+    def under(prefix):
+        return path == prefix or path.startswith(prefix + "/")
+
+    if under("/admin/auth") or under("/admin/team-users") or under("/admin/audit"):
+        return None  # sign-in is for everyone; team and audit are permissions
+    if any(under(p) for p in _CAFE_EMAIL_READS) and ((method or "GET").upper() in ("GET", "HEAD") or path.endswith("/preview")):
+        return ("platform", "cafes")
+    for prefix, areas in _AREA_PREFIXES:
+        if under(prefix):
+            return areas
+    return ("cafes",)
+
+
+def in_areas(user: dict, areas: Optional[tuple]) -> bool:
+    mine = user.get("areas")
+    return mine is None or areas is None or any(a in mine for a in areas)
+
+
+def _check_areas(raw, role: str) -> Optional[list]:
+    """None (every vertical) or the chosen ones in a fixed order. Owners always have everything."""
+    if raw is None or role == "owner":
+        return None
+    if not isinstance(raw, list) or any(a not in AREAS for a in raw):
+        raise AdminAuthError(f"Areas must be a list of: {', '.join(AREAS)}.")
+    chosen = [a for a in AREAS if a in raw]
+    if not chosen:
+        raise AdminAuthError("Choose at least one area.")
+    return None if len(chosen) == len(AREAS) else chosen
+
+
 # --- users ------------------------------------------------------------------------------
 
 def _public_user(row) -> dict:
     role = row["role"]
+    areas = None if role == "owner" or row.get("areas") is None else [a for a in AREAS if a in row["areas"]]
+    permissions = ROLE_PERMISSIONS.get(role, set())
+    if areas is not None:
+        permissions = permissions - _WHOLE_COMPANY_PERMISSIONS
     return {
         "id": row["id"],
         "email": row["email"],
@@ -149,7 +231,8 @@ def _public_user(row) -> dict:
         "must_change_password": bool(row["must_change_password"]),
         "last_login_at": row["last_login_at"].isoformat() if row["last_login_at"] else None,
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
-        "permissions": sorted(ROLE_PERMISSIONS.get(role, set())),
+        "permissions": sorted(permissions),
+        "areas": areas,
     }
 
 
@@ -227,15 +310,16 @@ def create_user(actor: dict, data: dict, session=None) -> dict:
     email, name, role = _clean_email(data.get("email")), _clean_name(data.get("name")), _check_role(data.get("role") or "viewer")
     if role == "owner" and not can(actor["role"], "team.owners"):
         raise AdminAuthError("Only an owner can add another owner.", 403)
+    areas = _check_areas(data.get("areas"), role)
     supplied = data.get("password")
     password = _check_password(supplied) if supplied else generate_temp_password()
     if s.execute(text("SELECT 1 FROM admin_users WHERE lower(email) = :e"), {"e": email}).first():
         raise AdminAuthError("A team member with this email already exists.", 409)
     row = s.execute(text("""
-        INSERT INTO admin_users (email, name, role, password_hash, must_change_password, created_by)
-        VALUES (:e, :n, :r, :h, TRUE, :by) RETURNING *
-    """), {"e": email, "n": name, "r": role, "h": generate_password_hash(password), "by": actor["email"]}).mappings().one()
-    audit(s, actor["id"], actor["email"], "team.create", "admin_user", row["id"], {"role": role}, commit=False)
+        INSERT INTO admin_users (email, name, role, areas, password_hash, must_change_password, created_by)
+        VALUES (:e, :n, :r, CAST(:ar AS TEXT[]), :h, TRUE, :by) RETURNING *
+    """), {"e": email, "n": name, "r": role, "ar": areas, "h": generate_password_hash(password), "by": actor["email"]}).mappings().one()
+    audit(s, actor["id"], actor["email"], "team.create", "admin_user", row["id"], {"role": role, "areas": areas or "all"}, commit=False)
     s.commit()
     result = _public_user(row)
     if not supplied:
@@ -272,6 +356,12 @@ def update_user(actor: dict, user_id: int, data: dict, session=None) -> dict:
             raise AdminAuthError("You can't change your own role.")
         changes.append("role = :r")
         params["r"] = role
+    if "areas" in data or data.get("role") == "owner":
+        areas = _check_areas(data.get("areas"), params.get("r", row["role"]))
+        if user_id == actor["id"] and areas != _public_user(row)["areas"]:
+            raise AdminAuthError("You can't change your own areas.")
+        changes.append("areas = CAST(:ar AS TEXT[])")
+        params["ar"] = areas
     if "is_active" in data:
         active = bool(data["is_active"])
         if user_id == actor["id"] and not active:
@@ -293,7 +383,7 @@ def update_user(actor: dict, user_id: int, data: dict, session=None) -> dict:
     if not changes:
         raise AdminAuthError("Nothing to change.")
     updated = s.execute(text(f"UPDATE admin_users SET {', '.join(changes)}, updated_at = now() WHERE id = :i RETURNING *"), params).mappings().one()
-    detail = {k: v for k, v in data.items() if k in ("role", "is_active", "reset_password", "unlock")}
+    detail = {k: v for k, v in data.items() if k in ("role", "areas", "is_active", "reset_password", "unlock")}
     audit(s, actor["id"], actor["email"], "team.update", "admin_user", user_id, detail, commit=False)
     s.commit()
     return {**_public_user(updated), **result_extra}
@@ -419,6 +509,10 @@ _TARGET_RES = (
     (re.compile(r"^/admin/subscription-models/([a-z0-9_]+)"), "plan"),
     (re.compile(r"^/collaborators/([0-9a-f-]{36})"), "partner"),
     (re.compile(r"^/products/([0-9a-f-]{36})"), "product"),
+    (re.compile(r"^/admin/app-offers/(\d+)"), "offer"),
+    (re.compile(r"^/admin/vouchers/(\d+)"), "voucher"),
+    (re.compile(r"^/admin/live/streams/([A-Za-z0-9_-]+)"), "stream"),
+    (re.compile(r"^/admin/live/hosts/([A-Za-z0-9_-]+)"), "streamer"),
     (re.compile(r"^/admin/team-users/(\d+)"), "admin_user"),
     (re.compile(r"^/admin/email/templates/([a-z0-9_]+)"), "email_template"),
     (re.compile(r"^/admin/mail/templates/([a-z0-9_.]+)"), "system_email_template"),

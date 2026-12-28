@@ -75,7 +75,7 @@ def test_permission_for(method, path, expected):
 
 
 def test_role_descriptions_match_permissions():
-    """Settings > Team & roles promises these; keep them true."""
+    """Team access promises these; keep them true."""
     finance_areas = [("PUT", "/admin/subscription-models"), ("PUT", "/admin/invoices/profile"),
                      ("POST", "/admin/payouts/mark-paid"), ("POST", "/admin/vendors/7/subscriptions/change")]
     for method, path in finance_areas:
@@ -91,6 +91,39 @@ def test_role_descriptions_match_permissions():
     for role in ("operations", "finance", "viewer"):
         assert not can(role, permission_for("PUT", "/admin/payouts/settings"))
         assert not can(role, permission_for("POST", "/admin/mail/templates/x/publish"))
+
+
+@pytest.mark.parametrize("method,path,areas", [
+    ("GET", "/admin/vendors", ("cafes",)),
+    ("GET", "/admin/console/summary", ("cafes",)),
+    ("POST", "/admin/payouts/mark-paid", ("cafes",)),
+    ("POST", "/admin/app-offers", ("cafes",)),
+    ("GET", "/admin/vouchers", ("cafes",)),
+    ("POST", "/games", ("cafes",)),
+    ("GET", "/admin/organizers/tournaments", ("tournaments",)),
+    ("GET", "/admin/organizersx", ("cafes",)),
+    ("GET", "/admin/live", ("streaming",)),
+    ("PATCH", "/admin/live/settings", ("streaming",)),
+    ("GET", "/admin/whatsapp/config", ("platform",)),
+    ("POST", "/admin/tv-releases", ("platform",)),
+    ("PUT", "/admin/mail/settings", ("platform",)),
+    ("POST", "/admin/email/send", ("cafes",)),
+    ("GET", "/admin/email/templates", ("platform", "cafes")),
+    ("PUT", "/admin/email/templates/x", ("platform",)),
+    ("GET", "/collaborators", ("marketplace",)),
+    ("GET", "/admin/auth/me", None),
+    ("GET", "/admin/team-users", None),
+    ("GET", "/admin/audit", None),
+])
+def test_areas_for(method, path, areas):
+    assert admin_auth.areas_for(method, path) == areas
+
+
+def test_new_offer_and_voucher_permissions():
+    assert permission_for("POST", "/admin/app-offers") == "settings.write"
+    assert permission_for("POST", "/admin/app-offers/4/end") == "settings.write"
+    assert permission_for("POST", "/admin/vouchers") == "money.write"
+    assert permission_for("GET", "/admin/vouchers/gamers") is None
 
 
 def test_roles():
@@ -379,3 +412,35 @@ def test_http_flow(client):
     assert not any(e["action"].startswith("POST /admin/followups") and e["status_code"] == 403 and e["actor_email"] == "v@hash.test" for e in audit)
     # Key-only callers (cron, other services) still work without a session.
     assert client.get("/api/admin/followups", headers=h).status_code == 200
+
+
+def test_members_can_be_limited_to_some_areas(client, s):
+    boss = admin_auth.resolve_session(owner(s)["token"], session=s)
+    base = {"email": "tara@hash.in", "name": "Tara", "role": "admin", "password": STRONG}
+    for bad in ([], ["cafe"], "cafes", [["cafes"]]):
+        with pytest.raises(AdminAuthError):
+            admin_auth.create_user(boss, {**base, "areas": bad}, session=s)
+        s.rollback()
+    tara = admin_auth.create_user(boss, {**base, "areas": ["streaming", "tournaments"]}, session=s)
+    assert tara["areas"] == ["tournaments", "streaming"]
+    # An admin limited to some areas can't see the team or the audit log, which cover every area.
+    assert "settings.write" in tara["permissions"] and not {"team.manage", "audit.read"} & set(tara["permissions"])
+    head = {"x-admin-key": KEY, "X-Admin-Session": admin_auth.login("tara@hash.in", STRONG, session=s)["token"]}
+    refused = client.get("/api/admin/console/summary", headers=head)
+    assert refused.status_code == 403 and refused.json["code"] == "area_forbidden"
+    for path in ("/api/admin/team-users", "/api/admin/audit"):
+        assert client.get(path, headers=head).json["code"] == "forbidden"
+    me = client.get("/api/admin/auth/me", headers=head).json
+    assert me["user"]["areas"] == ["tournaments", "streaming"] and [a["id"] for a in me["areas"]] == list(admin_auth.AREAS)
+    # Adding cafes opens it on the very next request; every area is stored as "all".
+    admin_auth.update_user(boss, tara["id"], {"areas": ["cafes", "tournaments"]}, session=s)
+    assert client.get("/api/admin/console/summary", headers=head).status_code == 200
+    assert admin_auth.update_user(boss, tara["id"], {"areas": list(admin_auth.AREAS)}, session=s)["areas"] is None
+    assert client.get("/api/admin/team-users", headers=head).status_code == 200
+    # Nobody changes their own areas, and owners always have everything.
+    tara_now = admin_auth.resolve_session(head["X-Admin-Session"], session=s)
+    with pytest.raises(AdminAuthError):
+        admin_auth.update_user(tara_now, tara["id"], {"areas": ["cafes"]}, session=s)
+    s.rollback()
+    admin_auth.update_user(boss, tara["id"], {"areas": ["cafes"]}, session=s)
+    assert admin_auth.update_user(boss, tara["id"], {"role": "owner"}, session=s)["areas"] is None

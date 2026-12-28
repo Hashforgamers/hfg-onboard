@@ -1,5 +1,6 @@
-"""Super admin > Bookings: find a booking at any cafe, change its time or station, discard it, and
-keep track of the refunds that still have to be sent. Also a cafe's WhatsApp message credits.
+"""Super admin > Bookings and Offers: find a booking at any cafe, change its time or station, discard it, and
+keep track of the refunds that still have to be sent. Also a cafe's WhatsApp message credits,
+offers Hash runs across cafes in the app, and vouchers Hash gives to gamers.
 
 hfg-booking owns bookings and credits (slots, refunds, passes, live updates to the cafe), so these
 routes forward to its /api/admin/* API with the shared SUPER_ADMIN_API_KEY, like
@@ -128,3 +129,47 @@ def whatsapp_credits(vendor_id):
 @require_super_admin
 def add_whatsapp_credits(vendor_id):
     return _change('POST', f'cafes/{vendor_id}/whatsapp-credits', ('credits', 'idempotency_key'), feature='WhatsApp credits need')
+
+
+# ---------- offers and vouchers run by Hash ----------
+
+@cafe_bookings_bp.route('/admin/app-offers', methods=['GET'])
+@require_super_admin
+def app_offers():
+    return forward('GET', 'app-offers', feature='Offers need')
+
+
+@cafe_bookings_bp.route('/admin/app-offers', methods=['POST'])
+@require_super_admin
+def create_app_offer():
+    return _change('POST', 'app-offers', ('vendor_ids', 'name', 'percent_off', 'starts_at', 'ends_at'), feature='Offers need')
+
+
+@cafe_bookings_bp.route('/admin/app-offers/<int:run_id>/end', methods=['POST'])
+@require_super_admin
+def end_app_offer(run_id):
+    return _change('POST', f'app-offers/{run_id}/end', ('vendor_id',), feature='Offers need')
+
+
+@cafe_bookings_bp.route('/admin/vouchers', methods=['GET'])
+@require_super_admin
+def list_vouchers():
+    return forward('GET', 'vouchers', params=_params('state', 'search', 'page'), feature='Vouchers need')
+
+
+@cafe_bookings_bp.route('/admin/vouchers/gamers', methods=['GET'])
+@require_super_admin
+def voucher_gamers():
+    return forward('GET', 'vouchers/gamers', params=_params('search'), feature='Vouchers need')
+
+
+@cafe_bookings_bp.route('/admin/vouchers', methods=['POST'])
+@require_super_admin
+def give_vouchers():
+    return _change('POST', 'vouchers', ('user_ids', 'discount_percentage', 'reason'), feature='Vouchers need')
+
+
+@cafe_bookings_bp.route('/admin/vouchers/<int:voucher_id>/cancel', methods=['POST'])
+@require_super_admin
+def cancel_voucher(voucher_id):
+    return _change('POST', f'vouchers/{voucher_id}/cancel', (), feature='Vouchers need')
