@@ -89,7 +89,7 @@ def auth_me():
         user = _member()
         return jsonify({"success": True, "user": user, "roles": [
             {"role": r, "label": admin_auth.ROLE_LABELS[r], "permissions": sorted(admin_auth.ROLE_PERMISSIONS[r])} for r in admin_auth.ROLES
-        ]}), 200
+        ], "areas": [{"id": a, "label": admin_auth.AREA_LABELS[a]} for a in admin_auth.AREAS]}), 200
     except Exception as exc:
         return _fail(exc)
 

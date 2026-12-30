@@ -186,3 +186,29 @@ def test_routes_need_the_admin_key_and_explain_errors(app, monkeypatch):
     listed = client.get('/api/admin/tv-releases', headers=key).json['data']
     assert listed['current'] is None and listed['releases'][0]['version'] == '1.0.0'
     assert client.post('/api/admin/tv-releases/999/publish', headers=key).status_code == 404
+
+
+PLAY = 'https://play.google.com/store/apps/details?id=com.hashforgamers.pstv'
+
+
+def test_google_play_links_are_tidied_and_other_play_pages_refused():
+    assert service.validate({'version': '1.2.0', 'download_url': PLAY + '&hl=en&gl=IN'})['download_url'] == PLAY
+    assert service.play_store_url(ASSET) is None
+    for bad in ('https://play.google.com/store/apps/developer?id=Hash', 'https://play.google.com/store/apps/details',
+                'https://play.google.com/store/apps/details?id=nodots'):
+        with pytest.raises(ReleaseError, match='Google Play'):
+            service.validate({'version': '1.2.0', 'download_url': bad})
+
+
+def test_google_play_release_is_published_without_a_file_check(app):
+    from db.extensions import db
+
+    def no_download(_url):
+        raise AssertionError('a store page is not a file')
+    draft = service.save_draft({'version': '1.2.0', 'download_url': PLAY}, 'asha@hash', inspect=no_download)
+    assert draft['store'] == 'google_play' and draft['sha256'] is None
+    assert service.recheck(draft['id'], inspect=no_download)['version'] == '1.2.0'
+    assert service.publish(draft['id'], 'asha@hash', inspect=no_download)['release']['is_current']
+    db.session.commit()
+    # The next version on Google Play uses the same link.
+    assert service.save_draft({'version': '1.3.0', 'download_url': PLAY}, 'asha@hash')['status'] == 'draft'

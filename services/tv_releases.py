@@ -6,6 +6,10 @@ The team publishes a new build here instead of setting server variables:
 * **Save a draft**: version, APK download link, release notes, "required" and
   "auto update". The server downloads the file once, checks it is really an
   Android app (an APK with AndroidManifest.xml) and fills in its SHA-256 and size.
+  The app can also be on Google Play: paste its Play Store link instead. Google
+  Play then installs and updates it, so there is no file or checksum to check and
+  TVs are never sent the update themselves. Keep adding each version that goes
+  live there, so the console can show which TVs are behind.
 * **Publish**: the file is downloaded again and must still match that checksum;
   then this version becomes the current one. hash-dashboard's "Get the TV app"
   and the TVs' own updates (UPDATE_APP, sent by hfg-dashboard-service) use it.
@@ -25,7 +29,7 @@ import hashlib
 import re
 import tempfile
 import zipfile
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 from sqlalchemy import text
@@ -53,6 +57,22 @@ def version_key(value):
     return (int(major), int(minor), int(patch), 0 if rest else 1)
 
 
+def play_store_url(url: str):
+    """The app's plain Play Store page for any link to it, or None when it is not a Play link."""
+    parts = urlsplit(url)
+    if parts.netloc.lower() != "play.google.com":
+        return None
+    package = (parse_qs(parts.query).get("id") or [""])[0]
+    if parts.path.rstrip("/") != "/store/apps/details" or not re.fullmatch(r"[A-Za-z]\w*(?:\.[A-Za-z]\w*)+", package, re.A):
+        raise ReleaseError("Paste the app's Google Play page link (https://play.google.com/store/apps/details?id=...).")
+    return f"https://play.google.com/store/apps/details?id={package}"
+
+
+def _inspector(url, inspect):
+    """How to check this link: a Play Store page has no file to download."""
+    return (lambda _url: {"sha256": None, "size_bytes": None}) if play_store_url(url) else (inspect or inspect_apk)
+
+
 def validate(data) -> dict:
     if not isinstance(data, dict):
         raise ReleaseError("Send the release as a JSON object.")
@@ -63,6 +83,7 @@ def validate(data) -> dict:
     parts = urlsplit(url)
     if parts.scheme != "https" or not parts.netloc or parts.username or parts.password or parts.fragment:
         raise ReleaseError("The APK link must be a direct https download link.")
+    url = play_store_url(url) or url
     if parts.netloc in ("drive.google.com", "docs.google.com"):
         raise ReleaseError("Google Drive links can't be installed by a TV. Use a GitHub Release asset or another direct download link.")
     if parts.netloc == "github.com" and not re.fullmatch(r"/[^/]+/[^/]+/releases/download/[^/]+/[^/]+\.apk", parts.path, re.I):
@@ -126,6 +147,7 @@ def _public(row) -> dict:
                                    "required", "auto_update", "created_by", "published_by", "withdrawn_by")}
     for k in ("checked_at", "created_at", "published_at", "withdrawn_at"):
         out[k] = row[k].isoformat() if row.get(k) else None
+    out["store"] = "google_play" if play_store_url(row["download_url"]) else None
     return out
 
 
@@ -166,8 +188,8 @@ def overview() -> dict:
 
 
 def save_draft(data, by: str, inspect=None) -> dict:
-    inspect = inspect or inspect_apk
     values = validate(data)
+    inspect = _inspector(values["download_url"], inspect)
     existing = db.session.execute(text("SELECT * FROM console_tv_releases WHERE version=:v FOR UPDATE"),
                                   {"v": values["version"]}).mappings().first()
     if existing and existing["status"] != "draft":
@@ -192,8 +214,8 @@ def save_draft(data, by: str, inspect=None) -> dict:
 
 
 def recheck(release_id, inspect=None) -> dict:
-    inspect = inspect or inspect_apk
     row = _row(release_id)
+    inspect = _inspector(row["download_url"], inspect)
     checked = inspect(row["download_url"])
     if row["status"] != "draft" and row["sha256"] and checked["sha256"] != row["sha256"]:
         raise ReleaseError("The file at this link has changed since it was published. Publish it as a new version.", 409)
@@ -204,12 +226,12 @@ def recheck(release_id, inspect=None) -> dict:
 
 def publish(release_id, by: str, inspect=None) -> dict:
     """Make this version current (also how a roll back is done)."""
-    inspect = inspect or inspect_apk
     db.session.execute(text("LOCK TABLE console_tv_releases IN SHARE ROW EXCLUSIVE MODE"))
     row = _row(release_id)
     if row["is_current"]:
         raise ReleaseError("This version is already the current one.", 409)
-    if not row["sha256"]:
+    inspect = _inspector(row["download_url"], inspect)
+    if not row["sha256"] and not play_store_url(row["download_url"]):
         raise ReleaseError("Check the APK link first.", 409)
     checked = inspect(row["download_url"])
     if checked["sha256"] != row["sha256"]:
