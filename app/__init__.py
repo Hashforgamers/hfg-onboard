@@ -204,6 +204,8 @@ def create_app():
         (('POST',), r'^/api/upload-photos/(?P<vendor>\d+)$'),
         (('POST', 'DELETE'), r'^/api/vendors/(?P<vendor>\d+)/supported-games$'),
     ), allow=has_admin_key)
+    from services.staff_activity import install_staff_activity
+    install_staff_activity(app)
     install_observability(app, 'hfg-onboard', db)
 
     return app
